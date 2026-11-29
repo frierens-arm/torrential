@@ -32,6 +32,11 @@ import { TurboServer } from '../dist/engine/turbo-server.js'
 
 const execFileAsync = promisify(execFile)
 
+// `-o /dev/null` is a POSIX path: on Windows curl.exe fails with "Could not open
+// /dev/null", which broke this matrix on the windows runners. NUL is the
+// Windows null device and is understood by curl.
+const NULL_OUT = process.platform === 'win32' ? 'NUL' : '/dev/null'
+
 const MB = 1024 * 1024
 const FILE_LENGTH = 4 * MB + 12345 // deliberately not piece-aligned
 const PIECE_LENGTH = 256 * 1024
@@ -187,7 +192,7 @@ console.log(`\nturbo server on ${origin}\n`)
   // with %{size_download} instead (headers are excluded from that metric).
   const sizeOut = await execFileAsync(
     'curl',
-    ['-s', '--head', '-o', '/dev/null', '-w', '%{size_download}', `${origin}/stream`],
+    ['-s', '--head', '-o', NULL_OUT, '-w', '%{size_download}', `${origin}/stream`],
     { timeout: 5000 }
   )
   check('8. HEAD body empty (size_download = 0)', sizeOut.stdout.trim() === '0')
@@ -195,7 +200,7 @@ console.log(`\nturbo server on ${origin}\n`)
 
 /* ---------- 9. OPTIONS ---------- */
 {
-  const res = await curl(['-X', 'OPTIONS', '-D', '-', '-o', '/dev/null', `${origin}/stream`])
+  const res = await curl(['-X', 'OPTIONS', '-D', '-', '-o', NULL_OUT, `${origin}/stream`])
   check('9. OPTIONS → 204 + CORS methods', res.toString().includes(' 204 ') && res.toString().includes('GET, HEAD, OPTIONS'))
 }
 
@@ -220,13 +225,13 @@ console.log(`\nturbo server on ${origin}\n`)
 {
   const res404 = await curl([`${origin}/definitely/not/here`])
   check('13. unknown path → 404', res404.toString().split('\r\n')[0].includes(' 404 '))
-  const res405 = await curl(['-X', 'POST', '-D', '-', '-o', '/dev/null', `${origin}/stream`])
+  const res405 = await curl(['-X', 'POST', '-D', '-', '-o', NULL_OUT, `${origin}/stream`])
   check('13. POST → 405', res405.toString().split('\r\n')[0].includes(' 405 '))
 }
 
 /* ---------- 15. aborted connection resilience ---------- */
 {
-  await execFileAsync('curl', ['-s', '--max-time', '0.3', '-o', '/dev/null', `${origin}/stream`], { timeout: 5000 }).catch(() => {})
+  await execFileAsync('curl', ['-s', '--max-time', '0.3', '-o', NULL_OUT, `${origin}/stream`], { timeout: 5000 }).catch(() => {})
   await new Promise(r => setTimeout(r, 300))
   const res = await curl(['-H', 'Range: bytes=0-9', `${origin}/stream`])
   check('15. server healthy after mid-stream abort', res.toString().split('\r\n')[0].includes(' 206 '))
