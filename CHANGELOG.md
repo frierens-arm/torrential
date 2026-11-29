@@ -30,6 +30,18 @@ for, and readable when it is not.
   what an unreachable computer looks like, so a revoked link and a blocked
   network could not be told apart from the handset. Any path outside the live
   token now returns a small page that says the request reached this computer.
+- **The phone's read-ahead followed the wrong reader.** The piece window was
+  anchored at the minimum read position of every connection, so a paused range
+  request left open at an earlier byte held it there while the phone was
+  elsewhere. Measured here with two LAN readers: the phone read at 103 MB
+  while the priority window covered 0–9 MB, leaving the pieces it was about to
+  need to spare bandwidth — which appears as playback starting and stopping
+  every few seconds while the desktop plays fine. The window now follows a
+  recent remote read whenever it is ahead, and is sized from measured playback
+  as well as swarm speed, so the reader is always inside its own read-ahead.
+- **The phone started on the first frame it received.** It now waits for six
+  seconds of film (never more than twelve) before it starts, turning a handful
+  of start/stop stutters into one short "buffering".
 - **An undecodable container was still transferred to the phone.** A hidden
   `<video>` keeps loading, so the MKV page pulled pieces that could never be
   shown and dragged the turbo window with them. The media source is now

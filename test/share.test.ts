@@ -2,8 +2,10 @@ import { after, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import {
+  REMOTE_LEAD_MS,
   TurboServer,
   browserPlayable,
+  leadPlayhead,
   remotePathAllowed,
   renderPhonePage,
   renderShareRefusal
@@ -93,6 +95,36 @@ describe('remotePathAllowed', () => {
     assert.equal(remotePathAllowed('/stream.mkv', TOKEN, '192.168.1.50'), false)
     assert.equal(remotePathAllowed(`/webtorrent/${'a'.repeat(40)}/file.mkv`, TOKEN, '192.168.1.50'), false)
     assert.equal(remotePathAllowed('/p/othertoken', TOKEN, '192.168.1.50'), false)
+  })
+})
+
+describe('leadPlayhead', () => {
+  const now = 1_000_000
+
+  it('follows the phone when a quieter connection sits behind it', () => {
+    // The failure this fixes: a paused range request at 0.8 MB holding the
+    // read-ahead while the phone reads at 102 MB.
+    assert.equal(
+      leadPlayhead(851968, { position: 107216896, lastActivity: now - 500 }, now),
+      107216896
+    )
+  })
+
+  it('ignores a phone that has gone quiet', () => {
+    assert.equal(
+      leadPlayhead(851968, { position: 107216896, lastActivity: now - REMOTE_LEAD_MS - 1 }, now),
+      851968
+    )
+  })
+
+  it('does not jump to a reader that is behind', () => {
+    assert.equal(leadPlayhead(107216896, { position: 851968, lastActivity: now }, now), 107216896)
+  })
+
+  it('uses the phone when there is no qualifying connection', () => {
+    assert.equal(leadPlayhead(null, { position: 42, lastActivity: now }, now), 42)
+    assert.equal(leadPlayhead(null, { position: null, lastActivity: null }, now), null)
+    assert.equal(leadPlayhead(null, { position: 42, lastActivity: null }, now), null)
   })
 })
 
@@ -194,6 +226,27 @@ describe('renderPhonePage', () => {
     assert.match(html, /finished — tap play to watch again/)
     // A thin buffer reads as a warning, which is what the phone can act on.
     assert.match(html, /ahead < 4\)/)
+  })
+
+  it('waits for a cushion before starting, unless it is a live remux', () => {
+    const mp4 = renderPhonePage({
+      fileName: 'episode.mp4',
+      fileSize: 1_000,
+      mediaPath: '/p/abcd2345/media.mp4'
+    })
+    assert.match(mp4, /var CUSHION = 6/)
+    assert.match(mp4, /var LIVE = false/)
+    assert.match(mp4, /cushionReady/)
+    // Capped, so a thin swarm still starts instead of buffering forever.
+    assert.match(mp4, /12000/)
+
+    const remux = renderPhonePage({
+      fileName: 'episode.mkv',
+      fileSize: 1_000,
+      mediaPath: '/p/abcd2345/media.mkv',
+      livePath: '/p/abcd2345/live.mp4'
+    })
+    assert.match(remux, /var LIVE = true/)
   })
 
   it('emits one consistent document, with every element the script touches', () => {

@@ -267,6 +267,38 @@ export function selectPlayhead(
   return null
 }
 
+/** How long a remote read still counts as "the phone is here". */
+export const REMOTE_LEAD_MS = 20_000
+
+/**
+ * Which reader the piece window should follow.
+ *
+ * `selectPlayhead` answers "who is behind?", which is the right question for a
+ * desktop player that probes the end of the file. It is the wrong question for
+ * a phone: a paused range request left open at an earlier byte answers
+ * "earlier" for the whole idle window while the phone is minutes ahead. The
+ * window then spends its priority on bytes behind the film, and the pieces the
+ * phone is about to need are fetched at spare bandwidth — which the viewer sees
+ * as playback starting and stopping every few seconds.
+ *
+ * A fresh remote read is the best evidence of where the film actually is, so it
+ * wins whenever it is ahead of the connection minimum. Exported for the tests.
+ */
+export function leadPlayhead(
+  connectionPlayhead: number | null,
+  remote: { position: number | null; lastActivity: number | null },
+  now: number,
+  leadMs = REMOTE_LEAD_MS
+): number | null {
+  const position = remote.position
+  const fresh =
+    position !== null &&
+    remote.lastActivity !== null &&
+    now - remote.lastActivity <= leadMs
+  if (fresh && (connectionPlayhead === null || position > connectionPlayhead)) return position
+  return connectionPlayhead
+}
+
 /**
  * Is `pathname` reachable from this peer?
  *
@@ -1159,7 +1191,11 @@ export class TurboServer {
    * closed, new one opened) takes over immediately.
    */
   private computePlayhead(): number {
-    const playhead = selectPlayhead(this.connections.values(), Date.now())
+    const playhead = leadPlayhead(
+      selectPlayhead(this.connections.values(), Date.now()),
+      { position: this.remotePlayheadByte, lastActivity: this.remoteLastReadAt },
+      Date.now()
+    )
     if (playhead === null) return this.lastPlayhead
     this.lastPlayhead = playhead
     return playhead
@@ -1236,8 +1272,15 @@ export class TurboServer {
     const lastPiece = Array.isArray(torrent.pieces) ? torrent.pieces.length - 1 : -1
     if (pieceLength <= 0 || lastPiece < 0) return
 
+    // A window measured in seconds of *swarm* speed is not the same as seconds
+    // of film: a 0.3 MB/s swarm with a 1.2 MB/s video gives a 9 MB window, and
+    // a phone that is further ahead than that sits outside its own read-ahead.
+    // Covering windowSecs of measured playback as well keeps the reader inside
+    // the window however slow the swarm is.
     const windowSecs = this.opts.windowSecs ?? 30
-    const winBytes = CLAMP(Math.round((this.speedEwma ?? 0) * windowSecs), 8 * MB, 192 * MB)
+    const bySpeed = Math.round((this.speedEwma ?? 0) * windowSecs)
+    const byPlayback = Math.round((this.velocityEwma ?? 0) * windowSecs)
+    const winBytes = CLAMP(Math.max(bySpeed, byPlayback), 8 * MB, 192 * MB)
     const winPieces = Math.max(1, Math.ceil(winBytes / pieceLength))
     const to = Math.min(lastPiece, playheadPiece + winPieces)
     const slack = Math.max(1, Math.floor(winPieces / 4))
@@ -1437,6 +1480,7 @@ export function renderPhonePage(info: {
   const playback = livePath ?? info.mediaPath
   const inline = playable || livePath !== null
   const videoSrc = inline ? ` src="${playback}"` : ''
+  const liveJson = livePath ? 'true' : 'false'
   const videoTag =
     `<video id="player"${videoSrc}${inline ? ' autoplay' : ''} playsinline webkit-playsinline` +
     ` preload="auto"${inline ? '' : ' hidden'}></video>`
@@ -1671,6 +1715,7 @@ button[hidden]{display:none}
   var MEDIA = ${mediaJson};
   var TICK = ${tickJson};
   var START = ${startJson};
+  var LIVE = ${liveJson};
   var video = document.getElementById('player');
   var stage = document.getElementById('stage');
   var sheet = document.getElementById('sheet');
@@ -1811,6 +1856,33 @@ button[hidden]{display:none}
     tap.hidden = true;
     wake();
     video.play().catch(function () {});
+  }
+
+  /* Start with a cushion rather than on the first frame. A phone that begins
+     the moment byte zero arrives then stutters whenever the swarm or the Wi-Fi
+     dips; waiting for six seconds of film turns that into one short "buffering"
+     and a smooth start. Capped at twelve seconds so a thin swarm still plays. */
+  var CUSHION = 6;
+  var gate = true;
+  var gateUntil = 0;
+
+  function bufferedEdge() {
+    var edge = 0;
+    try {
+      if (video.buffered.length) edge = video.buffered.end(video.buffered.length - 1);
+    } catch (err) {}
+    return edge;
+  }
+
+  function cushionReady() {
+    if (LIVE) return true; // a live remux has no duration to cushion against
+    if (!knownDuration()) return false; // wait for metadata, not for bytes
+    return bufferedEdge() - video.currentTime >= CUSHION;
+  }
+
+  function cushionState() {
+    var have = Math.max(0, Math.round(bufferedEdge() - video.currentTime));
+    setState('buffering — ' + have + 's of ' + CUSHION + 's ready before it starts', true);
   }
 
   function setSheet(open) {
@@ -1965,6 +2037,15 @@ button[hidden]{display:none}
 
   video.addEventListener('play', function () {
     document.body.classList.add('is-playing');
+    if (gate && !cushionReady()) {
+      if (!gateUntil) gateUntil = Date.now() + 12000;
+      if (Date.now() < gateUntil) {
+        video.pause();
+        cushionState();
+        return;
+      }
+    }
+    gate = false;
     wake();
   });
   video.addEventListener('playing', function () {
@@ -1984,7 +2065,14 @@ button[hidden]{display:none}
       tick(false);
     }
   });
-  video.addEventListener('progress', paint);
+  video.addEventListener('progress', function () {
+    paint();
+    if (!gate || !gateUntil) return;
+    if (!cushionReady() && Date.now() < gateUntil) { cushionState(); return; }
+    gate = false;
+    tap.hidden = true;
+    video.play().catch(function () {});
+  });
   video.addEventListener('pause', function () {
     document.body.classList.remove('is-playing');
     paint();
