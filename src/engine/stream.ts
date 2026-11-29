@@ -289,6 +289,7 @@ export class StreamEngine {
   private phonePositionSecs: number | null = null
   private phoneDurationSecs: number | null = null
   private phonePaused = false
+  private phoneBytesPerSec: number | null = null
   /** Duration of the served file, for byte → timestamp hand-offs. */
   private durationSecs: number | null = null
   private metaCacheHit = false
@@ -394,6 +395,7 @@ export class StreamEngine {
       phonePositionSecs: this.phonePositionSecs,
       phoneDurationSecs: this.phoneDurationSecs,
       phonePaused: this.phonePaused,
+      phoneBytesPerSec: this.phoneBytesPerSec,
       awaitingFile: this.awaitingFile,
       files: this.awaitingFile ? (this.fileInfos ?? undefined) : undefined,
       backend: 'torrent',
@@ -520,6 +522,7 @@ export class StreamEngine {
     this.phonePositionSecs = null
     this.phoneDurationSecs = null
     this.phonePaused = false
+    this.phoneBytesPerSec = null
     this.durationSecs = null
     this.phase = 'connecting'
     this.metaCacheHit = false
@@ -832,6 +835,7 @@ export class StreamEngine {
           snap.remotePositionSecs ?? estimatePositionSecs(snap.remotePlayheadByte, size, this.durationSecs)
         this.phoneDurationSecs = snap.remoteDurationSecs ?? (this.durationSecs ?? null)
         this.phonePaused = snap.remotePaused && this.phonePositionSecs !== null
+        this.phoneBytesPerSec = snap.remoteBytesPerSec
         this.bufferAheadSecs = snap.bufferAheadSecs
         if (snap.bufferAheadSecs !== null && snap.bufferAheadSecs < 10 && this.phase === 'streaming') {
           if (!this.stallWarned) {
@@ -848,6 +852,7 @@ export class StreamEngine {
         this.phoneIdleSecs = null
         this.phonePositionSecs = null
         this.phonePaused = false
+        this.phoneBytesPerSec = null
       }
 
       this.emitStats()

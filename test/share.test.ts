@@ -5,7 +5,8 @@ import {
   TurboServer,
   browserPlayable,
   remotePathAllowed,
-  renderPhonePage
+  renderPhonePage,
+  renderShareRefusal
 } from '../src/engine/turbo-server.js'
 import type { TurboFile, TurboTorrent } from '../src/engine/turbo-server.js'
 
@@ -259,6 +260,17 @@ describe('TurboServer phone share', () => {
     const res = await request(port, `/p/${TOKEN}`, { method: 'HEAD' })
     assert.equal(res.status, 200)
     assert.equal(res.body, '')
+  })
+
+  it('tells a LAN peer that it reached the server, not that the network failed', () => {
+    // A phone cannot tell an empty 404 from "nothing is listening"; the page
+    // it gets back is the proof the request arrived at all.
+    const html = renderShareRefusal()
+    assert.match(html, /This page loaded from your computer/)
+    assert.match(html, /press <b>l<\/b>/)
+    // It is reachable from the LAN, so it must not leak the share or the file.
+    assert.doesNotMatch(html, new RegExp(TOKEN), 'must never echo the share token')
+    assert.doesNotMatch(html, /episode|magnet/i)
   })
 
   it('404s an unknown token and any non-share route', async () => {

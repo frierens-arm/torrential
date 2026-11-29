@@ -1,4 +1,5 @@
 import type { StreamStats } from '../types.js'
+import { formatBytes } from './format.js'
 
 /**
  * Phone hand-off rules that are worth testing without a TUI or a socket:
@@ -80,6 +81,8 @@ export function phoneStatus(input: {
   phoneDurationSecs?: number | null
   /** The phone says it is paused — resuming means "where I left it". */
   phonePaused?: boolean
+  /** Bytes/second reaching the phone — the number that explains buffering. */
+  phoneBytesPerSec?: number | null
 }): PhoneStatus | null {
   if (!input.active) {
     return input.pending
@@ -123,6 +126,10 @@ export function phoneStatus(input: {
     parts.push(`${(input.phoneProgress * 100).toFixed(0)}% of the file`)
   }
   if (idle !== null) parts.push(idle < 2 ? 'reading now' : `last read ${idle}s ago`)
+  // Only worth printing once it is real: a phone that is stalled shows 0, and
+  // "0 B/s" next to a playhead that is not moving is the diagnosis itself.
+  const rate = input.phoneBytesPerSec ?? null
+  if (rate !== null && rate >= 1000) parts.push(`${formatBytes(rate)}/s`)
   if (input.bufferAheadSecs !== null) {
     parts.push(`cache ≈ ${formatClock(input.bufferAheadSecs)} ahead`)
   }

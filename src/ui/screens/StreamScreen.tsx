@@ -106,7 +106,8 @@ export function StreamScreen({
     bufferAheadSecs: stats.bufferAheadSecs,
     phonePositionSecs: stats.phonePositionSecs,
     phoneDurationSecs: stats.phoneDurationSecs,
-    phonePaused: stats.phonePaused
+    phonePaused: stats.phonePaused,
+    phoneBytesPerSec: stats.phoneBytesPerSec
   })
   const otherAddresses = phone.hosts.filter(host => host !== phone.host)
 

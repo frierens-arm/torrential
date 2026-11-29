@@ -136,6 +136,7 @@ const stats: StreamStats = {
   phonePositionSecs: null,
   phoneDurationSecs: null,
   phonePaused: false,
+  phoneBytesPerSec: null,
   awaitingFile: false,
   backend: 'torrent'
 }
@@ -203,6 +204,28 @@ check('shows the phone clock, not just a percentage', mirrorBackOut.includes('12
 check('offers the switchback at that clock', mirrorBackOut.includes('take back at 12:34'), mirrorBackOut)
 check('says the stream never stopped', mirrorBackOut.includes('the stream never stopped'), mirrorBackOut)
 mirrorBack.unmount()
+
+const ratePhone = render(
+  <StreamScreen
+    stats={{ ...stats, phones: 1, phonePositionSecs: 754, phoneDurationSecs: 2700, phoneBytesPerSec: 1_450_000 }}
+    player={null}
+    phone={{
+      active: true,
+      pending: false,
+      url: SHARE_URL,
+      host: '192.168.1.42',
+      hosts: ['192.168.1.42'],
+      error: null,
+      startAtSecs: 754
+    }}
+    onTogglePhone={() => {}}
+    onCycleAddress={() => {}}
+    keepCache={false}
+    onStop={() => {}}
+  />
+)
+check('shows the rate the phone receives', (ratePhone.lastFrame() ?? '').includes('1.45 MB/s'), ratePhone.lastFrame())
+ratePhone.unmount()
 
 const pausedPhone = render(
   <StreamScreen

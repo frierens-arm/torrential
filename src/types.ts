@@ -221,6 +221,12 @@ export interface StreamStats {
   /** True while the phone reports that it is paused. */
   phonePaused: boolean
   /**
+   * Bytes per second currently reaching the phone. A phone that buffers while
+   * this machine has plenty cached shows a low number here — which is the
+   * difference between "the swarm is behind" and "the phone link is".
+   */
+  phoneBytesPerSec: number | null
+  /**
    * Multi-file torrent waiting on the interactive file picker: `files`
    * carries the candidate list; the UI calls engine.selectFile(index).
    */

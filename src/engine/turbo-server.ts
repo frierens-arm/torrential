@@ -92,6 +92,12 @@ export interface TurboSnapshot {
   remotePaused: boolean
   /** True once any other device has requested the share page or its media. */
   remoteSeen: boolean
+  /**
+   * Bytes per second actually reaching other devices right now. A phone that
+   * buffers every few seconds and one that plays smoothly look identical in
+   * every other field, so this is what makes the difference visible.
+   */
+  remoteBytesPerSec: number | null
 }
 
 /* ------------------------------------------------------------------ *
@@ -333,6 +339,10 @@ export class TurboServer {
   private remotePaused = false
   /** Where to start a freshly mirrored phone, in seconds (desktop playhead). */
   private shareStartSecs: number | null = null
+  /** Sampled every tick: bytes written to other devices since the last sample. */
+  private remoteBytesWindow = 0
+  private remoteBytesPerSec: number | null = null
+  private lastRateAt = Date.now()
 
   // telemetry
   private speedEwma: number | null = null
@@ -423,6 +433,9 @@ export class TurboServer {
   }
 
   private resetRemoteTelemetry(): void {
+    this.remoteBytesWindow = 0
+    this.remoteBytesPerSec = null
+    this.lastRateAt = Date.now()
     this.remoteSeenAt = null
     this.remotePlayheadByte = null
     this.remoteLastReadAt = null
@@ -702,8 +715,7 @@ export class TurboServer {
       // so a shared stream cannot be reached by guessing a torrent path.
       const shareBase = this.shareToken ? `/p/${this.shareToken}` : null
       if (!remotePathAllowed(pathname, this.shareToken, req.socket.remoteAddress)) {
-        res.writeHead(404, { 'Content-Length': 0 })
-        res.end()
+        this.serveShareRefusal(res)
         return
       }
       // Reaching this line from another device proves the QR worked, even if
@@ -862,6 +874,25 @@ export class TurboServer {
     res.end(reqless(res) ? undefined : payload)
   }
 
+  /**
+   * What a LAN peer gets when it asks for a path it may not have.
+   *
+   * An empty 404 was indistinguishable from "nothing is listening" once it
+   * reached a phone: every mobile browser renders both as "can't connect, did
+   * you type the URL right?". A page that arrives proves the phone reached
+   * this computer, which is the one fact needed to tell a stale or expired
+   * link from a network that never delivered the request at all.
+   */
+  private serveShareRefusal(res: ServerResponse): void {
+    const payload = Buffer.from(renderShareRefusal(), 'utf8')
+    res.writeHead(404, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Length': payload.length,
+      'Cache-Control': 'no-store'
+    })
+    res.end(reqless(res) ? undefined : payload)
+  }
+
   private serveListing(res: ServerResponse, torrent?: TurboTorrent): void {
     const t = torrent ?? this.torrent
     let body = '<!doctype html><html><body><h1>torrential</h1>'
@@ -960,6 +991,7 @@ export class TurboServer {
           // different connection, and the TUI needs the position to persist.
           this.remotePlayheadByte = conn.position
           this.remoteLastReadAt = conn.lastActivity
+          this.remoteBytesWindow += chunk.byteLength
         }
         if (!res.write(chunk)) {
           await new Promise<void>(resolve => {
@@ -1139,6 +1171,18 @@ export class TurboServer {
     if (!torrent || !file) return
     const now = Date.now()
 
+    // What the phone is really getting. Buffering every few seconds with a
+    // healthy cache on this machine is otherwise indistinguishable from
+    // smooth playback: every other phone field describes position, not rate.
+    const sampledSecs = (now - this.lastRateAt) / 1000
+    if (sampledSecs > 0) {
+      const sample = this.remoteBytesWindow / sampledSecs
+      this.remoteBytesPerSec =
+        this.remoteBytesPerSec === null ? sample : this.remoteBytesPerSec * 0.6 + sample * 0.4
+      this.remoteBytesWindow = 0
+      this.lastRateAt = now
+    }
+
     // prune dead connections
     for (const [id, conn] of this.connections) {
       if (!conn.open || now - conn.lastActivity > 120_000) this.connections.delete(id)
@@ -1267,7 +1311,8 @@ export class TurboServer {
       remotePositionSecs: this.remotePositionSecs,
       remoteDurationSecs: this.remoteDurationSecs,
       remotePaused: this.remotePaused,
-      remoteSeen: this.remoteSeenAt !== null
+      remoteSeen: this.remoteSeenAt !== null,
+      remoteBytesPerSec: this.remoteBytesPerSec
     }
   }
 }
@@ -1275,6 +1320,43 @@ export class TurboServer {
 /* ------------------------------------------------------------------ *
  * helpers
  * ------------------------------------------------------------------ */
+
+/**
+ * Human-readable "you reached me, but not a live share" page.
+ *
+ * Deliberately tiny and dependency-free, and safe for a LAN peer to see: it
+ * names no file, no torrent and no token.
+ */
+export function renderShareRefusal(): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b0f14">
+<title>torrential</title>
+<style>
+:root { color-scheme: dark; }
+body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+  background: #0b0f14; color: #e6edf3; padding: 24px;
+  font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 34rem; }
+h1 { font-size: 18px; margin: 0 0 12px; letter-spacing: .01em; }
+p { margin: 0 0 10px; color: #9fb0c0; }
+b { color: #6ee7a8; }
+</style>
+</head>
+<body>
+<main>
+  <h1>torrential</h1>
+  <p><b>This page loaded from your computer.</b> The network between the phone and the
+     computer is fine — the link itself is not a live share.</p>
+  <p>Open the address shown on the QR in the app, or press <b>l</b> there to publish a
+     fresh one. A share is revoked the moment you stop it.</p>
+</main>
+</body>
+</html>`
+}
 
 function extOf(name: string): string {
   const dot = name.lastIndexOf('.')

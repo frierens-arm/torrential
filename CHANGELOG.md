@@ -25,6 +25,11 @@ for, and readable when it is not.
 - **The QR address can be changed live with `a`.** Detection can pick a VPN or
   a second NIC on a multi-homed machine; the old recovery was a restart with
   `--lan-ip <addr>`, which threw away the stream.
+- **A refused LAN request answered with an empty body.** A phone browser
+  renders that as "can't connect, did you type the URL right?" — byte for byte
+  what an unreachable computer looks like, so a revoked link and a blocked
+  network could not be told apart from the handset. Any path outside the live
+  token now returns a small page that says the request reached this computer.
 - **An undecodable container was still transferred to the phone.** A hidden
   `<video>` keeps loading, so the MKV page pulled pieces that could never be
   shown and dragged the turbo window with them. The media source is now
@@ -74,6 +79,13 @@ a dead swarm used to record a share that could never start, because 'error'
   is a number instead of an endless green dot. `TurboSnapshot` gained
   `remotePlayheadByte` / `remoteLastReadAt`; `StreamStats` gained
   `phoneProgress` / `phoneIdleSecs`.
+- **The phone's throughput, on screen.**
+  `● phone connected — 12:34 / 45:00 · reading now · 1.4 MB/s · cache ≈ 0:28
+  ahead`. Sampled from the bytes actually written to other devices, because a
+  phone that buffers every few seconds with a healthy cache here used to look
+  identical to one playing smoothly: every other field describes position, not
+  rate. `TurboSnapshot` gained `remoteBytesPerSec`, `StreamStats` gained
+  `phoneBytesPerSec`.
 - **A container warning before the QR is scanned.** Sharing an MKV/AVI says the
   page will hand the file to VLC, so an unplayable phone is not mistaken for a
   broken QR code.

@@ -85,6 +85,19 @@ describe('phoneStatus', () => {
     assert.match(status?.text ?? '', /waiting for your phone/)
   })
 
+  it('prints the rate the phone is really receiving', () => {
+    // A phone that buffers every few seconds looks identical to a healthy one
+    // in position and cache terms; the rate is the number that separates them.
+    const status = phoneStatus({ ...base, phoneBytesPerSec: 1_450_000 })
+    assert.equal(status?.tone, 'playing')
+    assert.match(status?.text ?? '', /1\.45 MB\/s/)
+  })
+
+  it('omits a rate too low to be meaningful', () => {
+    const status = phoneStatus({ ...base, phoneBytesPerSec: 0 })
+    assert.doesNotMatch(status?.text ?? '', /\/s/)
+  })
+
   it('describes a reading phone with position and cache', () => {
     const status = phoneStatus(base)
     assert.equal(status?.tone, 'playing')
