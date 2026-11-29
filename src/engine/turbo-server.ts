@@ -1522,26 +1522,42 @@ video[hidden]{display:none}
    :after. The displacement is Chromium-only (WebKit 245510; Firefox drops the
    whole declaration), so the frosted layer is a separate pseudo-element: a
    browser that ignores url(#lens) still gets glass, never a blank panel. */
-.pane{position:relative;border-radius:var(--r);border:1px solid var(--edge);
-  background:rgba(17,22,28,.44);
-  box-shadow:0 18px 44px rgba(0,0,0,.46),
-    inset 0 1px 0 rgba(255,255,255,.42),
-    inset 0 -1px 0 rgba(255,255,255,.09),
-    inset 1px 0 0 rgba(255,255,255,.12),
-    inset -1px 0 0 rgba(255,255,255,.12)}
+.pane{position:relative;border-radius:var(--r);border:1px solid rgba(255,255,255,.20);
+  background:rgba(9,13,18,.62);
+  box-shadow:0 18px 40px rgba(0,0,0,.52),
+    inset 0 0 0 1px rgba(255,255,255,.45),
+    inset 0 1px 0 rgba(255,255,255,.80),
+    inset 1px 0 0 rgba(255,120,180,.35),
+    inset -1px 0 0 rgba(90,190,255,.35)}
 .pane>*{position:relative;z-index:2}
 .pane::before,.pane::after{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none}
 /* No isolation or transform on .pane: either would make it a backdrop root and
-   the frost would sample an empty layer instead of the film behind it. */
-.pane::before{z-index:0;background:rgba(17,22,28,.40);
-  -webkit-backdrop-filter:blur(18px) saturate(175%) brightness(1.06);
-  backdrop-filter:blur(18px) saturate(175%) brightness(1.06)}
+   the frost would sample an empty layer instead of the film behind it.
+
+   Two declarations, on purpose: an engine that cannot reference an SVG filter
+   from backdrop-filter drops the second and keeps the frosted one. The ORDER
+   inside the value is the whole effect — the lens runs on the sharp backdrop
+   and the blur follows. Blurring first and bending afterwards moves an image
+   that is already smooth, which reads as a flat block instead of glass. */
+.pane::before{z-index:0;
+  background:linear-gradient(180deg,rgba(255,255,255,.20),rgba(255,255,255,.07) 38%,rgba(6,10,14,.34) 100%);
+  -webkit-backdrop-filter:blur(16px) saturate(180%);
+  backdrop-filter:blur(16px) saturate(180%);
+  -webkit-backdrop-filter:url(#lens) blur(8px) saturate(195%) brightness(107%);
+  backdrop-filter:url(#lens) blur(8px) saturate(195%) brightness(107%)}
+/* Specular: a corner window reflection plus a diagonal sheen. */
+/* Specular (a window reflection at the top-left), a diagonal sheen, and a
+   static grain: over a dark scene the texture is what says "material" rather
+   than "dark box", and a tiled SVG pattern costs nothing per frame. */
 .pane::after{z-index:1;
-  background:linear-gradient(146deg,rgba(255,255,255,.20) 0%,rgba(255,255,255,.06) 26%,rgba(255,255,255,0) 54%);
-  -webkit-backdrop-filter:url(#lens);
-  backdrop-filter:url(#lens)}
+  background-image:radial-gradient(38% 120% at 18% -10%,rgba(255,255,255,.55),rgba(255,255,255,0) 70%),
+    linear-gradient(146deg,rgba(255,255,255,.16) 0%,rgba(255,255,255,.04) 22%,rgba(255,255,255,0) 50%),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)' opacity='0.30'/%3E%3C/svg%3E");
+  background-size:auto, auto, 120px 120px;
+  background-repeat:no-repeat, no-repeat, repeat;
+  opacity:.7}
 @supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
-  .pane{background:rgba(9,13,18,.72)}
+  .pane{background:rgba(9,13,18,.86)}
 }
 @media (prefers-reduced-transparency:reduce){
   .pane{background:rgba(9,13,18,.92)}
@@ -1589,6 +1605,7 @@ video[hidden]{display:none}
 .is-playing .i-play{display:none}
 .time{font-size:11.5px;color:var(--dim);font-variant-numeric:tabular-nums;min-width:34px;
   text-align:center;letter-spacing:.02em}
+.titles,.controls{text-shadow:0 1px 3px rgba(0,0,0,.45)}
 .track{position:relative;flex:1;height:30px;display:flex;align-items:center;
   touch-action:none;cursor:pointer}
 .rail{position:relative;width:100%;height:5px;border-radius:999px;
@@ -1653,10 +1670,10 @@ button[hidden]{display:none}
 </head>
 <body class="${inline ? 'inline' : 'handoff'}">
 <svg class="lens-defs" width="0" height="0" aria-hidden="true" focusable="false">
-  <filter id="lens" x="-12%" y="-12%" width="124%" height="124%" color-interpolation-filters="sRGB">
-    <feTurbulence type="fractalNoise" baseFrequency="0.009 0.014" numOctaves="2" seed="4" result="bend"/>
-    <feGaussianBlur in="bend" stdDeviation="1.4" result="soft"/>
-    <feDisplacementMap in="SourceGraphic" in2="soft" scale="10" xChannelSelector="R" yChannelSelector="G"/>
+  <filter id="lens" x="-14%" y="-14%" width="128%" height="128%" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency="0.014 0.021" numOctaves="2" seed="9" result="bend"/>
+    <feGaussianBlur in="bend" stdDeviation="1.2" result="soft"/>
+    <feDisplacementMap in="SourceGraphic" in2="soft" scale="46" xChannelSelector="R" yChannelSelector="G"/>
   </filter>
 </svg>
 <main class="stage" id="stage">

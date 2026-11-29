@@ -161,14 +161,16 @@ describe('renderPhonePage', () => {
     })
     const before = /\.pane::before\{[^}]*\}/.exec(html)?.[0] ?? ''
     const after = /\n\.pane::after\{[^}]*\}/.exec(html)?.[0] ?? ''
+    // Easy path for engines that cannot reference an SVG filter here.
     assert.match(before, /backdrop-filter:blur\(/)
-    // The refraction is Chromium-only (WebKit 245510; Firefox drops the whole
-    // declaration), so it must sit on its own layer — a browser that ignores
-    // it then still has the frosted layer underneath instead of a blank panel.
-    assert.match(after, /backdrop-filter:url\(#lens\)/)
-    assert.doesNotMatch(after, /blur\(/)
+    // The lens must run before the blur: bending an already-smooth backdrop is
+    // invisible, which is how the first version shipped as a flat block.
+    assert.match(before, /backdrop-filter:url\(#lens\) blur\(8px\)/)
+    assert.match(html, /scale="46"/)
+    // The sheen layer carries no backdrop filter of its own.
+    assert.doesNotMatch(after, /backdrop-filter/)
     assert.match(html, /feDisplacementMap/)
-    assert.match(before, /rgba\(17,22,28,\.40\)/)
+    assert.match(before, /rgba\(255,255,255,\.20\)/)
     // A backdrop root would make the frost sample an empty layer.
     assert.doesNotMatch(before + after, /isolation|backdrop-root/)
     assert.doesNotMatch(/\.pane\{[^}]*\}/.exec(html)?.[0] ?? '', /isolation|transform/)

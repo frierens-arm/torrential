@@ -101,13 +101,15 @@ a dead swarm used to record a share that could never start, because 'error'
 - **A phone page built like a cinema app, not a debug form.** Full-bleed video
   with one glass title bar and one control pill: play/pause, a scrubber with
   the buffered tail drawn behind the playhead, a clock, fullscreen, and IINA's
-  habit of fading everything out 2.6 s into the film. The glass is layered —
-  tint, frost, a refracted backdrop (`feDisplacementMap`) and a screen-blended
-  sheen — with the frost kept on its own layer so Safari, which ignores the SVG
-  reference, still gets glass. It covers only those two bars, and only while
-  they are visible: a full-screen backdrop filter would re-sample every decoded
-  frame on the phone's GPU. Still one document, no fonts, no images, no script
-  beyond the file itself.
+  habit of fading everything out 2.6 s into the film. The glass actually
+  refracts: an inline `feDisplacementMap` bends the backdrop and only then
+  blurs it, under a corner window reflection, a diagonal sheen, a grain tile
+  and a chromatic rim. The order is the whole effect — warping after the blur
+  moves an image that is already smooth, which reads as a flat translucent
+  block, and that is what the first attempt shipped. It covers only those two
+  bars, and only while they are visible: a full-screen backdrop filter would
+  re-sample every decoded frame on the phone's GPU. Still one document, no
+  fonts, no images, no script beyond the file itself.
 - **The details that make it feel like a player.** Double-tap either side of
   the film to skip ten seconds, with a small pane saying which way; a reload
   after a stall resumes where it stopped instead of rewinding; the screen wake
