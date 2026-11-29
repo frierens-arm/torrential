@@ -1,0 +1,20 @@
+# dependencies
+node_modules/
+
+# build output
+dist/
+
+# logs & os cruft
+*.log
+.DS_Store
+Thumbs.db
+
+# editors
+.idea/
+.vscode/
+
+# local test caches
+.cache-test/
+
+# local agent/tool metadata
+.freebuff/
