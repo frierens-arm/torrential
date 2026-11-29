@@ -86,6 +86,24 @@ a dead swarm used to record a share that could never start, because 'error'
   identical to one playing smoothly: every other field describes position, not
   rate. `TurboSnapshot` gained `remoteBytesPerSec`, `StreamStats` gained
   `phoneBytesPerSec`.
+- **A phone page built like a cinema app, not a debug form.** Full-bleed video
+  with one glass title bar and one control pill: play/pause, a scrubber with
+  the buffered tail drawn behind the playhead, a clock, fullscreen, and IINA's
+  habit of fading everything out 2.6 s into the film. The glass is layered —
+  tint, frost, a refracted backdrop (`feDisplacementMap`) and a screen-blended
+  sheen — with the frost kept on its own layer so Safari, which ignores the SVG
+  reference, still gets glass. It covers only those two bars, and only while
+  they are visible: a full-screen backdrop filter would re-sample every decoded
+  frame on the phone's GPU. Still one document, no fonts, no images, no script
+  beyond the file itself.
+- **The details that make it feel like a player.** Double-tap either side of
+  the film to skip ten seconds, with a small pane saying which way; a reload
+  after a stall resumes where it stopped instead of rewinding; the screen wake
+  lock is taken again after a notification sends the tab to the background;
+  the controls come back on their own when the film ends; the buffered line
+  turns amber under four seconds; and there is no double-tap zoom or stray
+  text selection to fight. The resume position lives in memory only — the page
+  still stores nothing on the phone.
 - **A container warning before the QR is scanned.** Sharing an MKV/AVI says the
   page will hand the file to VLC, so an unplayable phone is not mistaken for a
   broken QR code.

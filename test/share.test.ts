@@ -121,6 +121,101 @@ describe('renderPhonePage', () => {
     assert.match(html, /playsinline/)
   })
 
+  it('builds the glass from layers, so losing the lens keeps the frost', () => {
+    const html = renderPhonePage({
+      fileName: 'episode.mp4',
+      fileSize: 1_000,
+      mediaPath: '/p/abcd2345/media.mp4'
+    })
+    const before = /\.pane::before\{[^}]*\}/.exec(html)?.[0] ?? ''
+    const after = /\n\.pane::after\{[^}]*\}/.exec(html)?.[0] ?? ''
+    assert.match(before, /backdrop-filter:blur\(/)
+    // The refraction is Chromium-only (WebKit 245510; Firefox drops the whole
+    // declaration), so it must sit on its own layer — a browser that ignores
+    // it then still has the frosted layer underneath instead of a blank panel.
+    assert.match(after, /backdrop-filter:url\(#lens\)/)
+    assert.doesNotMatch(after, /blur\(/)
+    assert.match(html, /feDisplacementMap/)
+    assert.match(before, /rgba\(17,22,28,\.40\)/)
+    // A backdrop root would make the frost sample an empty layer.
+    assert.doesNotMatch(before + after, /isolation|backdrop-root/)
+    assert.doesNotMatch(/\.pane\{[^}]*\}/.exec(html)?.[0] ?? '', /isolation|transform/)
+    assert.match(html, /prefers-reduced-transparency/)
+  })
+
+  it('is a player first: its own chrome, which gets out of the way', () => {
+    const html = renderPhonePage({
+      fileName: 'episode.mp4',
+      fileSize: 1_000,
+      mediaPath: '/p/abcd2345/media.mp4'
+    })
+    const videoTag = /<video[^>]*>/.exec(html)?.[0] ?? ''
+    assert.doesNotMatch(videoTag, /\bcontrols\b/)
+    assert.match(html, /id="track"/)
+    assert.match(html, /id="play"/)
+    assert.match(html, /id="full"/)
+    // The bars fade out during playback instead of sitting on the film, which
+    // is also what keeps the backdrop filter off the GPU while it plays.
+    assert.match(html, /\.is-idle #dock\{transform:translateY/)
+    assert.match(html, /2600/)
+  })
+
+  it('stays one self-contained document', () => {
+    const html = renderPhonePage({
+      fileName: 'episode.mp4',
+      fileSize: 1_000,
+      mediaPath: '/p/abcd2345/media.mp4'
+    })
+    assert.doesNotMatch(html, /<link\b|<img\b|@import|@font-face/)
+    assert.doesNotMatch(html, /(?:src|href)=["']https?:/)
+    assert.ok(Buffer.byteLength(html) < 40_000, `page is ${Buffer.byteLength(html)} bytes`)
+  })
+
+  it('carries the small player details, not just a play button', () => {
+    const html = renderPhonePage({
+      fileName: 'episode.mp4',
+      fileSize: 1_000,
+      mediaPath: '/p/abcd2345/media.mp4'
+    })
+    // Double tap either side of the film skips ten seconds, and says so.
+    assert.match(html, /id="toast"/)
+    assert.match(html, /jump\(event\.clientX/)
+    // A reload resumes in memory instead of rewinding.
+    assert.match(html, /var resumeAt = 0/)
+    assert.match(html, /resumeAt = isFinite/)
+    // …and still stores nothing on the phone.
+    assert.doesNotMatch(html, /localStorage|sessionStorage|indexedDB/)
+    // No double-tap zoom or accidental text selection to fight.
+    assert.match(html, /touch-action:manipulation/)
+    assert.match(html, /prefers-reduced-motion/)
+    // The screen stays awake after a notification took the tab away.
+    assert.match(html, /visibilitychange/)
+    // The controls return when the film ends, ready to replay.
+    assert.match(html, /finished — tap play to watch again/)
+    // A thin buffer reads as a warning, which is what the phone can act on.
+    assert.match(html, /ahead < 4\)/)
+  })
+
+  it('emits one consistent document, with every element the script touches', () => {
+    const html = renderPhonePage({
+      fileName: 'episode.mp4',
+      fileSize: 1_000,
+      mediaPath: '/p/abcd2345/media.mp4'
+    })
+    const count = (text: string, ch: string) => text.split(ch).length - 1
+    const style = /<style>([\s\S]*?)<\/style>/.exec(html)?.[1] ?? ''
+    const script = /<script>([\s\S]*?)<\/script>/.exec(html)?.[1] ?? ''
+    assert.equal(count(style, '{'), count(style, '}'), 'unbalanced CSS')
+    assert.equal(count(script, '{'), count(script, '}'), 'unbalanced script')
+    const ids = [...html.matchAll(/getElementById\('([^']+)'\)/g)].map(m => m[1])
+    assert.ok(ids.length > 10)
+    for (const id of ids) {
+      // #try exists only for containers the browser may refuse to decode.
+      if (id === 'try') continue
+      assert.match(html, new RegExp(`id="${id}"`), `the script wants #${id}`)
+    }
+  })
+
   it('classifies containers by extension', () => {
     assert.equal(browserPlayable('episode.mp4'), true)
     assert.equal(browserPlayable('EPISODE.WEBM'), true)
@@ -178,7 +273,9 @@ describe('renderPhonePage', () => {
     assert.match(html, /\/p\/abcd2345\/tick/)
     assert.match(html, /var START = 754/)
     assert.match(html, /loadedmetadata/)
-    assert.match(html, /video\.currentTime = START/)
+    // A retry's captured position wins over the mirrored offset.
+    assert.match(html, /resumeAt \|\| \(START > 0 \? START : 0\)/)
+    assert.match(html, /video\.currentTime = target/)
   })
 
   it('never fetches a container the phone cannot decode', () => {

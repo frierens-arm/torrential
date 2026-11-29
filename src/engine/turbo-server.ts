@@ -1386,14 +1386,24 @@ function humanBytes(bytes: number): string {
 
 
 /**
- * Self-contained phone page.
+ * Self-contained phone page — a small cinema player in the liquid-glass idiom
+ * of IINA and macOS 26.
  *
  * Deliberately dependency-free: no framework, no build step, no external
- * request. It is a web player first (tap once to satisfy the mobile autoplay
- * rule) and a hand-off to VLC second, for containers — mkv, HEVC, AC3 — a
- * mobile browser refuses to decode. Nothing here saves the file: playback is
- * an ordinary HTTP Range stream from the computer.
- */export function renderPhonePage(info: {
+ * request, no web fonts, no raster images. The glass is four CSS layers — a
+ * tint on the element, frost + saturation on :before, a refracted backdrop
+ * through one inline SVG displacement filter plus a screen-blended sheen on
+ * :after — and it covers only the two control bars, which hide themselves
+ * while a film plays. A full-screen backdrop-filter would re-sample every
+ * decoded frame on the phone's GPU, which is the cost this page exists to
+ * avoid.
+ *
+ * It is a web player first (tap once to satisfy the mobile autoplay rule) and
+ * a hand-off to VLC second, for containers — mkv, HEVC, AC3 — a mobile browser
+ * refuses to decode. Nothing here saves the file: playback is an ordinary HTTP
+ * Range stream from the computer.
+ */
+export function renderPhonePage(info: {
   fileName: string
   fileSize: number
   mediaPath: string
@@ -1428,78 +1438,270 @@ function humanBytes(bytes: number): string {
   const inline = playable || livePath !== null
   const videoSrc = inline ? ` src="${playback}"` : ''
   const videoTag =
-    `<video id="player"${videoSrc} controls${inline ? ' autoplay' : ''} playsinline` +
-    ` webkit-playsinline preload="auto"${inline ? '' : ' hidden'}></video>`
+    `<video id="player"${videoSrc}${inline ? ' autoplay' : ''} playsinline webkit-playsinline` +
+    ` preload="auto"${inline ? '' : ' hidden'}></video>`
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0b0f14">
+<meta name="theme-color" content="#05070a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>${name} · torrential</title>
 <style>
-:root { color-scheme: dark; }
-* { box-sizing: border-box; }
-html, body { margin: 0; min-height: 100%; background: #0b0f14; color: #e6edf3;
-  font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-main { min-height: 100vh; display: flex; flex-direction: column; align-items: center;
-  justify-content: center; gap: 14px; padding: 16px; }
-video { width: 100%; max-width: 960px; max-height: 68vh; background: #000; border-radius: 12px;
-  box-shadow: 0 10px 40px rgba(0,0,0,.55); }
-#tap { position: fixed; left: 50%; top: 38%; transform: translate(-50%, -50%); z-index: 2;
-  border: 0; border-radius: 999px; padding: 14px 26px; font-size: 17px; font-weight: 600;
-  color: #04120c; background: #6ee7a8; box-shadow: 0 8px 24px rgba(0,0,0,.5); }
-#tap[hidden] { display: none; }
-.state { width: 100%; max-width: 960px; font-size: 13px; color: #8b98a5;
-  font-variant-numeric: tabular-nums; }
-.state.warn { color: #ff7b72; }
-.hint.warn { color: #ff7b72; }
-.meta { width: 100%; max-width: 960px; display: flex; flex-direction: column; gap: 6px; }
-.name { font-weight: 600; word-break: break-word; }
-.sub, .hint { color: #8b98a5; font-size: 13px; }
-.note { color: #f0c674; font-size: 13px; }
-.note.warn { color: #ff7b72; }
-.actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; }
-.btn { appearance: none; border: 1px solid #2b333d; border-radius: 10px; padding: 11px 16px;
-  font-size: 14px; font-weight: 600; text-decoration: none; color: #e6edf3; background: #161d25; }
-.btn.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
-.hint { margin: 8px 0 0; }
+:root{
+  color-scheme:dark;
+  --ink:#f4f7fb;
+  --dim:rgba(244,247,251,.58);
+  --edge:rgba(255,255,255,.16);
+  --mint:#6ee7a8;
+  --r:22px;
+  --ease:cubic-bezier(.22,.61,.36,1);
+}
+*{box-sizing:border-box}
+html{height:100%}
+body{min-height:100%;margin:0;background:#05070a;color:var(--ink);letter-spacing:.005em;
+  touch-action:manipulation;-webkit-user-select:none;user-select:none;
+  font:15px/1.42 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  -webkit-text-size-adjust:100%;-webkit-tap-highlight-color:transparent;overscroll-behavior:none}
+body:not(.handoff){overflow:hidden}
+:focus-visible{outline:2px solid rgba(110,231,168,.9);outline-offset:2px}
+.lens-defs{position:absolute;width:0;height:0;overflow:hidden;pointer-events:none}
+.stage{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+  background:radial-gradient(130% 92% at 50% -12%,#101a23 0%,#080c11 52%,#04070a 100%)}
+video{width:100%;height:100%;object-fit:contain;background:#000;display:block}
+video[hidden]{display:none}
+
+/* ── liquid glass ────────────────────────────────────────────────────────
+   Tint on the element, frost + saturation on :before, refraction + sheen on
+   :after. The displacement is Chromium-only (WebKit 245510; Firefox drops the
+   whole declaration), so the frosted layer is a separate pseudo-element: a
+   browser that ignores url(#lens) still gets glass, never a blank panel. */
+.pane{position:relative;border-radius:var(--r);border:1px solid var(--edge);
+  background:rgba(17,22,28,.44);
+  box-shadow:0 18px 44px rgba(0,0,0,.46),
+    inset 0 1px 0 rgba(255,255,255,.42),
+    inset 0 -1px 0 rgba(255,255,255,.09),
+    inset 1px 0 0 rgba(255,255,255,.12),
+    inset -1px 0 0 rgba(255,255,255,.12)}
+.pane>*{position:relative;z-index:2}
+.pane::before,.pane::after{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none}
+/* No isolation or transform on .pane: either would make it a backdrop root and
+   the frost would sample an empty layer instead of the film behind it. */
+.pane::before{z-index:0;background:rgba(17,22,28,.40);
+  -webkit-backdrop-filter:blur(18px) saturate(175%) brightness(1.06);
+  backdrop-filter:blur(18px) saturate(175%) brightness(1.06)}
+.pane::after{z-index:1;
+  background:linear-gradient(146deg,rgba(255,255,255,.20) 0%,rgba(255,255,255,.06) 26%,rgba(255,255,255,0) 54%);
+  -webkit-backdrop-filter:url(#lens);
+  backdrop-filter:url(#lens)}
+@supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+  .pane{background:rgba(9,13,18,.72)}
+}
+@media (prefers-reduced-transparency:reduce){
+  .pane{background:rgba(9,13,18,.92)}
+  .pane::before,.pane::after{background:none;
+    -webkit-backdrop-filter:none;backdrop-filter:none}
+}
+@media (prefers-reduced-motion:reduce){
+  .chrome,.toast{transition:none}
+}
+
+/* ── chrome: everything that fades away while the film plays ── */
+/* Slide, don't fade: an ancestor at opacity < 1 becomes a backdrop root, so
+   the frost would drop out mid-fade and flash flat. Moving the whole bar
+   keeps the glass intact while it leaves. */
+.chrome{position:absolute;transition:transform .32s var(--ease),opacity .32s var(--ease)}
+.is-idle #top{transform:translateY(calc(-100% - 80px));pointer-events:none}
+.is-idle #dock{transform:translateY(calc(100% + 80px));pointer-events:none}
+.is-idle .scrim{opacity:0}
+.scrim{inset:0;z-index:1;pointer-events:none;
+  background:linear-gradient(180deg,rgba(0,0,0,.5) 0%,rgba(0,0,0,0) 22%,rgba(0,0,0,0) 68%,rgba(0,0,0,.58) 100%)}
+
+#top{top:max(12px,env(safe-area-inset-top));left:max(12px,env(safe-area-inset-left));
+  right:max(12px,env(safe-area-inset-right));z-index:2;display:flex;align-items:center;
+  gap:10px;padding:10px 8px 10px 14px;border-radius:18px}
+.titles{flex:1;min-width:0}
+.name{font-size:13.5px;font-weight:600;letter-spacing:.01em;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.sub{margin-top:1px;font-size:11px;color:var(--dim);letter-spacing:.06em;text-transform:uppercase;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+#dock{z-index:2;left:0;right:0;bottom:max(14px,env(safe-area-inset-bottom));
+  padding:0 max(12px,env(safe-area-inset-left)) 0 max(12px,env(safe-area-inset-right));
+  display:flex;flex-direction:column;align-items:center;gap:9px}
+.controls{display:flex;align-items:center;gap:8px;width:min(620px,100%);padding:7px 10px 7px 12px}
+.icon{appearance:none;-webkit-appearance:none;border:0;background:transparent;color:var(--ink);
+  width:38px;height:38px;border-radius:12px;display:grid;place-items:center;padding:0;
+  cursor:pointer;transition:background .16s var(--ease),transform .16s var(--ease)}
+.icon:hover{background:rgba(255,255,255,.1)}
+.icon:active{transform:scale(.94)}
+.icon svg{width:19px;height:19px}
+.icon svg.fill{fill:currentColor;stroke:none}
+.icon svg.line{fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.i-pause{display:none}
+.is-playing .i-pause{display:block}
+.is-playing .i-play{display:none}
+.time{font-size:11.5px;color:var(--dim);font-variant-numeric:tabular-nums;min-width:34px;
+  text-align:center;letter-spacing:.02em}
+.track{position:relative;flex:1;height:30px;display:flex;align-items:center;
+  touch-action:none;cursor:pointer}
+.rail{position:relative;width:100%;height:5px;border-radius:999px;
+  background:rgba(255,255,255,.16);overflow:hidden}
+.buf,.progress{position:absolute;inset:0 auto 0 0;width:0;border-radius:999px}
+.buf{background:rgba(255,255,255,.26)}
+.progress{background:linear-gradient(90deg,#8af3bb,var(--mint))}
+.knob{position:absolute;top:50%;left:0;width:13px;height:13px;margin:-6.5px 0 0 -6.5px;
+  border-radius:50%;background:#fff;box-shadow:0 1px 8px rgba(0,0,0,.55),0 0 0 1px rgba(0,0,0,.25);
+  opacity:0;transform:scale(.7);transition:opacity .18s var(--ease),transform .18s var(--ease)}
+.track:hover .knob,.track.is-drag .knob{opacity:1;transform:scale(1)}
+.track[aria-disabled=true] .knob{display:none}
+.track[aria-disabled=true] .rail{opacity:.45}
+.state{margin:0;font-size:11px;letter-spacing:.02em;color:var(--dim);text-align:center;
+  text-shadow:0 1px 4px rgba(0,0,0,.8);max-width:min(620px,92vw)}
+.state.warn{color:#ff9f96}
+
+#tap{z-index:2;left:50%;top:50%;transform:translate(-50%,-50%);width:88px;height:88px;
+  border-radius:50%;border:1px solid rgba(255,255,255,.65);padding:0;display:grid;
+  place-items:center;color:#04170f;background:rgba(255,255,255,.86);cursor:pointer;
+  box-shadow:0 14px 36px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.9)}
+#tap svg{width:30px;height:30px;margin-left:3px;fill:currentColor;stroke:none}
+#tap[hidden]{display:none}
+
+/* Double-tap seek feedback: a small pane that says what just happened. */
+.toast{position:absolute;left:50%;top:38%;z-index:4;transform:translate(-50%,-6px) scale(.96);
+  padding:10px 16px;border-radius:16px;border:1px solid var(--edge);
+  background:rgba(10,14,19,.62);color:var(--ink);font-size:13px;font-weight:600;
+  letter-spacing:.02em;opacity:0;pointer-events:none;
+  -webkit-backdrop-filter:blur(10px) saturate(160%);
+  backdrop-filter:blur(10px) saturate(160%);
+  transition:opacity .18s var(--ease),transform .18s var(--ease)}
+.toast.show{opacity:1;transform:translate(-50%,0) scale(1)}
+.toast[hidden]{display:none}
+
+.sheet{z-index:3;left:50%;bottom:calc(max(14px,env(safe-area-inset-bottom)) + 76px);
+  transform:translateX(-50%);width:min(440px,calc(100vw - 24px));padding:18px 18px 16px;
+  display:flex;flex-direction:column;gap:11px;max-height:78vh;overflow:auto;
+  -webkit-overflow-scrolling:touch}
+.sheet[hidden]{display:none}
+.sheet h2{margin:0;font-size:15px;font-weight:600;letter-spacing:.01em}
+body.handoff{overflow:auto}
+body.handoff .sheet{top:50%;bottom:auto;transform:translate(-50%,-50%);
+  width:min(430px,calc(100vw - 28px))}
+body.handoff #dock,body.handoff #tap,body.handoff #more{display:none}
+body.handoff .scrim{background:radial-gradient(70% 60% at 50% 50%,rgba(0,0,0,.55),rgba(0,0,0,.82))}
+.actions{display:flex;flex-wrap:wrap;gap:8px}
+.btn{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;
+  justify-content:center;min-height:44px;padding:11px 15px;border-radius:14px;
+  border:1px solid var(--edge);background:rgba(255,255,255,.09);color:var(--ink);
+  font:inherit;font-size:13.5px;font-weight:600;text-decoration:none;cursor:pointer;
+  transition:background .16s var(--ease),transform .16s var(--ease)}
+.btn:hover{background:rgba(255,255,255,.15)}
+.btn:active{transform:scale(.98)}
+.btn.primary{background:var(--mint);border-color:transparent;color:#04241a}
+.btn.primary:hover{background:#86f4be}
+.note{margin:0;font-size:12.5px;line-height:1.4;color:rgba(242,205,132,.95)}
+.note.warn{color:#ff9f96}
+.hint{margin:0;font-size:11.5px;line-height:1.45;color:var(--dim)}
+button[hidden]{display:none}
 </style>
 </head>
-<body>
-<main>
+<body class="${inline ? 'inline' : 'handoff'}">
+<svg class="lens-defs" width="0" height="0" aria-hidden="true" focusable="false">
+  <filter id="lens" x="-12%" y="-12%" width="124%" height="124%" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency="0.009 0.014" numOctaves="2" seed="4" result="bend"/>
+    <feGaussianBlur in="bend" stdDeviation="1.4" result="soft"/>
+    <feDisplacementMap in="SourceGraphic" in2="soft" scale="10" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+</svg>
+<main class="stage" id="stage">
   ${videoTag}
-  <button id="tap" type="button"${playable ? '' : ' hidden'}>▶ tap to play</button>
-  <div class="meta">
-    <div class="name">${name}</div>
-    <div class="sub">${size} · streaming from your computer over Wi-Fi</div>
-    <div class="note" id="note">${opening}</div>
-    <div class="state" id="state">starting — waiting for the first bytes from your computer</div>
+  <div class="scrim chrome" aria-hidden="true"></div>
+  <div class="toast" id="toast" aria-live="off"></div>
+
+  <header class="chrome pane top" id="top">
+    <div class="titles">
+      <div class="name">${name}</div>
+      <div class="sub">${size}${ext ? ` · ${ext}` : ''} · from your computer</div>
+    </div>
+    <button class="icon" id="more" type="button" aria-label="Player options" aria-expanded="${inline ? 'false' : 'true'}">
+      <svg class="fill" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="18" cy="12" r="1.7"/></svg>
+    </button>
+  </header>
+
+  <button class="chrome tap" id="tap" type="button" aria-label="Play">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5.4v13.2L19.6 12z"/></svg>
+  </button>
+
+  <div class="chrome dock" id="dock">
+    <p class="state" id="state">starting — waiting for the first bytes from your computer</p>
+    <div class="pane controls">
+      <button class="icon" id="play" type="button" aria-label="Play or pause">
+        <svg class="fill i-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.4 5.4c0-.9 1-1.4 1.7-.9l9 6.1c.6.4.6 1.4 0 1.8l-9 6.1c-.7.5-1.7 0-1.7-.9z"/></svg>
+        <svg class="fill i-pause" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="5" width="3.4" height="14" rx="1.5"/><rect x="13.6" y="5" width="3.4" height="14" rx="1.5"/></svg>
+      </button>
+      <span class="time" id="cur">0:00</span>
+      <div class="track" id="track" role="slider" aria-label="Seek" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+        <span class="rail"><span class="buf" id="buf"></span><span class="progress" id="fill"></span></span>
+        <span class="knob" id="knob"></span>
+      </div>
+      <span class="time" id="dur">--:--</span>
+      <button class="icon" id="full" type="button" aria-label="Fullscreen">
+        <svg class="line" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H4v5M15 4h5v5M15 20h5v-5M9 20H4v-5"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <section class="pane sheet" id="sheet"${inline ? ' hidden' : ''}>
+    <h2>${inline ? 'Playback' : 'Open in a player'}</h2>
+    <p class="note" id="note">${opening}</p>
     <div class="actions">
       <a id="vlc" class="btn primary" href="#" rel="noreferrer">Open in VLC</a>
       <button id="copy" class="btn" type="button">Copy stream link</button>
       ${playable || livePath ? '' : '<button id="try" class="btn" type="button">Try in this browser</button>'}
       <button id="retry" class="btn" type="button" hidden>Reload stream</button>
     </div>
-    ${playable ? '' : '<p class="hint warn">Still black? HEVC and XviD video cannot be decoded by any phone browser — tap Open in VLC, or copy the link into Infuse or nPlayer.</p>'}
+    ${playable ? '' : '<p class="hint">Still black? HEVC and XviD video cannot be decoded by any phone browser — tap Open in VLC, or copy the link into Infuse or nPlayer.</p>'}
     <p class="hint">Nothing is saved on this phone. The file streams from the computer until you close this page.</p>
-  </div>
+  </section>
 </main>
 <script>
 (function () {
   var MEDIA = ${mediaJson};
-  var video = document.getElementById('player');
-  var tap = document.getElementById('tap');
-  var note = document.getElementById('note');
-  var state = document.getElementById('state');
-  var retry = document.getElementById('retry');
-  var raw = location.origin + MEDIA;
   var TICK = ${tickJson};
   var START = ${startJson};
-  var lastTick = 0;
-  var ua = navigator.userAgent;
+  var video = document.getElementById('player');
+  var stage = document.getElementById('stage');
+  var sheet = document.getElementById('sheet');
+  var tap = document.getElementById('tap');
+  var more = document.getElementById('more');
+  var note = document.getElementById('note');
+  var state = document.getElementById('state');
+  var play = document.getElementById('play');
+  var track = document.getElementById('track');
+  var buf = document.getElementById('buf');
+  var fill = document.getElementById('fill');
+  var knob = document.getElementById('knob');
+  var cur = document.getElementById('cur');
+  var dur = document.getElementById('dur');
+  var retry = document.getElementById('retry');
+  var copyBtn = document.getElementById('copy');
   var vlc = document.getElementById('vlc');
   var tryBtn = document.getElementById('try');
+  var toast = document.getElementById('toast');
+  var raw = location.origin + MEDIA;
+  var lastTick = 0;
+  var dragging = false;
+  var idleTimer = 0;
+  var toastTimer = 0;
+  var lastTap = 0;
+  var tapTimer = 0;
+  /* Set by a reload or a player error, so a retry resumes instead of starting
+     the film again from 0:00. Kept in memory only: the page promises the phone
+     stores nothing. */
+  var resumeAt = 0;
+  var ua = navigator.userAgent;
 
   if (/Android/i.test(ua)) {
     vlc.textContent = 'Open in a player';
@@ -1512,6 +1714,7 @@ video { width: 100%; max-width: 960px; max-height: 68vh; background: #000; borde
   }
 
   function setState(text, warn) {
+    if (state.textContent === text) return;
     state.textContent = text;
     state.className = warn ? 'state warn' : 'state';
   }
@@ -1525,22 +1728,193 @@ video { width: 100%; max-width: 960px; max-height: 68vh; background: #000; borde
     return (h > 0 ? h + ':' + (m < 10 ? '0' : '') + m : String(m)) + ':' + (s < 10 ? '0' : '') + s;
   }
 
+  function knownDuration() {
+    return isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+  }
+
   function bufferedAhead() {
     var ahead = 0;
     try {
       for (var i = 0; i < video.buffered.length; i++) {
         var from = video.buffered.start(i);
         var to = video.buffered.end(i);
-        if (from <= video.currentTime && to >= video.currentTime) ahead = to - video.currentTime;
+        if (from <= video.currentTime + 0.25 && to >= video.currentTime) ahead = to - video.currentTime;
       }
     } catch (err) {}
     return ahead;
   }
 
-  function hideTap() { tap.hidden = true; }
-  tap.addEventListener('click', function () {
-    hideTap();
+  /* The scrubber is painted from events, never from a rAF loop: timeupdate
+     fires a few times a second, which is all a progress bar needs and costs
+     nothing while the film plays. */
+  function paint() {
+    var total = knownDuration();
+    var pct = total ? Math.min(1, Math.max(0, video.currentTime / total)) : 0;
+    fill.style.width = (pct * 100).toFixed(3) + '%';
+    knob.style.left = (pct * 100).toFixed(3) + '%';
+    cur.textContent = clock(video.currentTime);
+    dur.textContent = total ? clock(total) : 'live';
+    track.setAttribute('aria-valuenow', String(Math.round(pct * 100)));
+    track.setAttribute('aria-disabled', total ? 'false' : 'true');
+    var edge = 0;
+    try {
+      for (var i = 0; i < video.buffered.length; i++) {
+        if (video.buffered.start(i) <= video.currentTime + 0.25 &&
+            video.buffered.end(i) >= video.currentTime) edge = video.buffered.end(i);
+      }
+    } catch (err) {}
+    buf.style.width = total && edge ? Math.min(100, (edge / total) * 100).toFixed(3) + '%' : '0%';
+  }
+
+  function sheetOpen() { return !sheet.hidden; }
+
+  function say(text) {
+    if (!toast) return;
+    toast.textContent = text;
+    toast.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toast.classList.remove('show'); }, 750);
+  }
+
+  function jump(delta) {
+    var total = knownDuration();
+    if (!total) { say('live stream — no seeking'); return; }
+    video.currentTime = Math.max(0, Math.min(total, video.currentTime + delta));
+    paint();
+    say((delta > 0 ? '+' : '-') + Math.abs(delta) + 's');
+    wake();
+  }
+
+  /* Android drops the wake lock whenever the tab is hidden, which is exactly
+     what a notification does. Ask again when the page comes back. */
+  function holdScreen() {
+    if (!('wakeLock' in navigator)) return;
+    try { navigator.wakeLock.request('screen').catch(function () {}); } catch (err) {}
+  }
+
+  function wake() {
+    stage.classList.remove('is-idle');
+    clearTimeout(idleTimer);
+    if (!video.paused && !sheetOpen()) {
+      idleTimer = setTimeout(function () {
+        if (!video.paused && !sheetOpen() && !dragging) stage.classList.add('is-idle');
+      }, 2600);
+    }
+  }
+
+  function rest() {
+    clearTimeout(idleTimer);
+    stage.classList.add('is-idle');
+  }
+
+  function playVideo() {
+    tap.hidden = true;
+    wake();
     video.play().catch(function () {});
+  }
+
+  function setSheet(open) {
+    sheet.hidden = !open;
+    more.setAttribute('aria-expanded', open ? 'true' : 'false');
+    wake();
+  }
+
+  function fullscreen() {
+    var root = document.documentElement;
+    if (document.fullscreenElement || document.webkitFullscreenElement) {
+      if (document.exitFullscreen) document.exitFullscreen();
+      else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+      return;
+    }
+    if (root.requestFullscreen) root.requestFullscreen().catch(function () {});
+    else if (root.webkitRequestFullscreen) root.webkitRequestFullscreen();
+    else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
+  }
+
+  function seekTo(clientX) {
+    var total = knownDuration();
+    if (!total || !track.getBoundingClientRect) return;
+    var box = track.getBoundingClientRect();
+    var pct = Math.min(1, Math.max(0, (clientX - box.left) / box.width));
+    video.currentTime = pct * total;
+    paint();
+  }
+
+  /* Tapping the film does what a phone player does: the first tap brings the
+     controls back, the next one pauses, and a double tap either side of the
+     screen is a ten-second skip. The single tap waits 240 ms so a double tap
+     never fires a pause on the way. */
+  stage.addEventListener('click', function (event) {
+    var target = event.target;
+    var inChrome = false;
+    try { inChrome = !!(target.closest && target.closest('#top,#dock,#sheet,#tap')); } catch (err) {}
+    if (inChrome) return;
+    if (sheetOpen()) { setSheet(false); return; }
+    var now = Date.now();
+    if (now - lastTap < 300) {
+      lastTap = 0;
+      clearTimeout(tapTimer);
+      jump(event.clientX < (window.innerWidth || 1) / 2 ? -10 : 10);
+      return;
+    }
+    lastTap = now;
+    clearTimeout(tapTimer);
+    tapTimer = setTimeout(function () {
+      if (stage.classList.contains('is-idle')) { wake(); return; }
+      if (video.paused) playVideo();
+      else rest();
+    }, 240);
+  });
+
+  tap.addEventListener('click', playVideo);
+
+  play.addEventListener('click', function () {
+    if (video.paused) playVideo();
+    else { video.pause(); wake(); }
+  });
+
+  more.addEventListener('click', function () { setSheet(sheet.hidden); });
+
+  document.getElementById('full').addEventListener('click', function () {
+    fullscreen();
+    wake();
+  });
+
+  track.addEventListener('pointerdown', function (event) {
+    if (track.getAttribute('aria-disabled') === 'true') return;
+    dragging = true;
+    track.classList.add('is-drag');
+    if (track.setPointerCapture) { try { track.setPointerCapture(event.pointerId); } catch (err) {} }
+    seekTo(event.clientX);
+  });
+  track.addEventListener('pointermove', function (event) {
+    if (dragging) seekTo(event.clientX);
+  });
+  track.addEventListener('pointerup', function () {
+    dragging = false;
+    track.classList.remove('is-drag');
+    tick(true);
+    wake();
+  });
+  track.addEventListener('pointercancel', function () {
+    dragging = false;
+    track.classList.remove('is-drag');
+  });
+
+  document.addEventListener('keydown', function (event) {
+    var key = event.key;
+    // Space on a focused button already clicks it; don't toggle twice.
+    var tag = (event.target && event.target.tagName) || '';
+    if (key === ' ' && (tag === 'BUTTON' || tag === 'A')) return;
+    if (key === ' ' || key === 'k') {
+      event.preventDefault();
+      if (video.paused) playVideo(); else video.pause();
+    } else if (key === 'ArrowRight' || key === 'ArrowLeft') {
+      event.preventDefault();
+      jump(key === 'ArrowRight' ? 10 : -10);
+    } else if (key === 'f') {
+      fullscreen();
+    }
   });
 
   // Playback clock → the computer. One tiny beacon every few seconds is what
@@ -1551,7 +1925,7 @@ video { width: 100%; max-width: 960px; max-height: 68vh; background: #000; borde
     if (!force && now - lastTick < 4000) return;
     if (!isFinite(video.currentTime)) return;
     lastTick = now;
-    var d = isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+    var d = knownDuration();
     try {
       fetch(TICK + '?p=' + video.currentTime.toFixed(2) + '&d=' + d.toFixed(2) +
         '&s=' + (video.paused ? 0 : 1), { cache: 'no-store', keepalive: true })
@@ -1561,43 +1935,71 @@ video { width: 100%; max-width: 960px; max-height: 68vh; background: #000; borde
 
   // Mirrored mid-film: jump to the desktop player's position once the media
   // knows its own duration. Silently ignored for a live remux (no duration).
+  // A retry that captured a position wins: reconnecting should not rewind.
   video.addEventListener('loadedmetadata', function () {
-    if (!START || START <= 0) return;
-    if (!isFinite(video.duration) || video.duration <= START + 5) return;
-    try { video.currentTime = START; } catch (err) {}
+    var target = resumeAt || (START > 0 ? START : 0);
+    resumeAt = 0;
+    paint();
+    if (!target) return;
+    if (!knownDuration() || knownDuration() <= target + 5) return;
+    try { video.currentTime = target; } catch (err) {}
+    paint();
   });
 
-  // Live feedback: without this the page was a black rectangle that said
-  // nothing, so "buffers forever" could not be told apart from "working".
   function report() {
-    var known = isFinite(video.duration) && video.duration > 0;
-    if (!known && video.currentTime > 0.5) {
-      // A live remux has no duration and cannot be seeked.
+    var total = knownDuration();
+    if (!total && video.currentTime > 0.5) {
       setState('playing ' + clock(video.currentTime) + ' · live remux, no seeking');
       return;
     }
-    if (!known) {
+    if (!total) {
       setState('starting — the first pieces are still arriving from the swarm');
       return;
     }
-    setState('playing ' + clock(video.currentTime) + ' / ' + clock(video.duration) +
-      ' · ' + Math.round(bufferedAhead()) + 's buffered ahead');
+    var ahead = Math.round(bufferedAhead());
+    // Under four seconds left, the line reads as a warning: that is the phone
+    // telling the user the swarm (or the link) is behind, not the player.
+    setState('playing ' + clock(video.currentTime) + ' / ' + clock(total) +
+      ' · ' + ahead + 's buffered ahead', ahead < 4);
   }
 
+  video.addEventListener('play', function () {
+    document.body.classList.add('is-playing');
+    wake();
+  });
   video.addEventListener('playing', function () {
-    hideTap();
+    tap.hidden = true;
     retry.hidden = true;
-    if ('wakeLock' in navigator) navigator.wakeLock.request('screen').catch(function () {});
+    document.body.classList.add('is-playing');
+    holdScreen();
+    paint();
     report();
     tick(true);
+    wake();
   });
   video.addEventListener('timeupdate', function () {
+    paint();
     if (!video.paused) {
       report();
       tick(false);
     }
   });
-  video.addEventListener('pause', function () { tick(true); });
+  video.addEventListener('progress', paint);
+  video.addEventListener('pause', function () {
+    document.body.classList.remove('is-playing');
+    paint();
+    tick(true);
+    wake();
+  });
+  video.addEventListener('ended', function () {
+    document.body.classList.remove('is-playing');
+    tap.hidden = false;
+    setState('finished — tap play to watch again');
+    wake();
+  });
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && !video.paused) holdScreen();
+  });
   window.addEventListener('pagehide', function () { tick(true); });
   video.addEventListener('waiting', function () {
     setState('buffering — your computer is still pulling this part from the swarm');
@@ -1607,15 +2009,18 @@ video { width: 100%; max-width: 960px; max-height: 68vh; background: #000; borde
     retry.hidden = false;
   });
   video.addEventListener('error', function () {
-    hideTap();
+    resumeAt = isFinite(video.currentTime) ? video.currentTime : resumeAt;
+    tap.hidden = true;
     note.textContent = 'This browser cannot decode the file — open it in a player instead.';
     note.className = 'note warn';
     setState('the player gave up — reload the stream, or open the link in VLC', true);
     retry.hidden = false;
+    setSheet(true);
   });
 
   retry.addEventListener('click', function () {
     retry.hidden = true;
+    resumeAt = isFinite(video.currentTime) ? video.currentTime : resumeAt;
     note.textContent = 'Reconnecting to your computer…';
     note.className = 'note';
     setState('reconnecting…');
@@ -1623,12 +2028,11 @@ video { width: 100%; max-width: 960px; max-height: 68vh; background: #000; borde
     video.play().catch(function () {});
   });
 
-  document.getElementById('copy').addEventListener('click', function () {
-    var button = this;
+  copyBtn.addEventListener('click', function () {
     if (!navigator.clipboard) return;
     navigator.clipboard.writeText(raw).then(function () {
-      button.textContent = 'Copied';
-      setTimeout(function () { button.textContent = 'Copy stream link'; }, 1600);
+      copyBtn.textContent = 'Copied';
+      setTimeout(function () { copyBtn.textContent = 'Copy stream link'; }, 1600);
     }).catch(function () {});
   });
 
@@ -1639,6 +2043,8 @@ video { width: 100%; max-width: 960px; max-height: 68vh; background: #000; borde
     // pieces away from the desktop player.
     tryBtn.addEventListener('click', function () {
       video.hidden = false;
+      document.body.classList.remove('handoff');
+      setSheet(false);
       tap.hidden = false;
       tryBtn.hidden = true;
       if (!video.getAttribute('src')) video.setAttribute('src', MEDIA);
@@ -1647,12 +2053,14 @@ video { width: 100%; max-width: 960px; max-height: 68vh; background: #000; borde
     });
   }
 
-  setTimeout(function () { if (!video.paused) hideTap(); }, 500);
+  paint();
+  setTimeout(function () { if (!video.paused) tap.hidden = true; }, 500);
 })();
 </script>
 </body>
 </html>`
 }
+
 
 function reqless(res: ServerResponse): boolean {
   // HEAD responses must not carry a body; end() after headers only.
