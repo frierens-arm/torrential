@@ -49,7 +49,16 @@ describe('runDoctor', () => {
     if (nodeMajor >= 22) {
       assert.deepEqual(result.failures, [])
       assert.equal(result.ok, true)
-      assert.ok(report.includes('all clear'))
+      // The closing line reports the result, not this machine: a CI runner has
+      // no media player installed, so it prints 'usable, with N warnings'
+      // where a dev box prints 'all clear'. Assert whichever the result
+      // implies, so the test cannot depend on what happens to be installed.
+      if (result.warnings.length === 0) {
+        assert.ok(report.includes('all clear'), 'clean machine should report all clear')
+      } else {
+        assert.match(report, /usable, with \d+ warning/)
+        assert.ok(!report.includes('all clear'), 'warnings must not be called all clear')
+      }
     }
   })
 
