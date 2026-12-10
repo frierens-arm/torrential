@@ -23,6 +23,13 @@ after a minute it pulled bytes already behind the picture and competed with the
 rolling window. It is now deselected as soon as the reader passes its end
 (`releaseResumeWindow`); the band also uses a removable stream selection when
 the engine supports it, so the whole-file selection is never clipped.
+- **The dependency audit went red.** Two advisories landed in the runtime
+tree: `ws` (high, memory exhaustion via automatic pong responses) and
+`cross-spawn` (critical, command injection on Windows). `npm audit fix` moved
+them to `ws` 8.23.2 and `cross-spawn` 7.1.2 inside the ranges already used, so
+`npm audit --omit=dev --audit-level=high` passes again. Four moderate
+`css-what` advisories under `cheerio` remain and are below the gate; the only
+fix is a breaking `cheerio` downgrade, so they are left alone.
 - **The save path had no test.** `test/resume-save.test.ts` drives the whole
 chain: read position and clock → `watchedPosition()` → `recordProgress()` →
 `saveState()` → `loadState()` → `resumeOffer()`, including the 90 s readahead
