@@ -14,8 +14,10 @@ import type { WatchedEntry } from './state.js'
  *    can settle.
  *
  * The reader's HTTP position runs ahead of the picture: a player buffers tens
- * of seconds of readahead. `rewindPosition()` takes a little back so a resume
- * replays a few seconds instead of skipping any.
+ * of seconds of readahead (mpv is launched with `--cache-secs=90`). A saved
+ * point must never be past what was watched, so `watchedPosition()` takes the
+ * lower of two bounds: the read position minus a rewind, and the wall clock
+ * since playback started (nothing can have played for longer than that).
  */
 
 /** Below this, the episode was barely started: offer nothing. */
@@ -84,4 +86,31 @@ export function resumeOffer(
 export function rewindPosition(positionSecs: number): number {
   if (!Number.isFinite(positionSecs)) return 0
   return Math.max(0, Math.floor(positionSecs - RESUME_REWIND_SECS))
+}
+
+/**
+ * The clock to save, from two imperfect bounds.
+ *
+ * `readSecs` is where the player's HTTP reader is. It is ALWAYS ahead of the
+ * picture: mpv reads up to 90 s of cache, VLC 10 s or more. A point saved there
+ * can land a minute past what was watched.
+ *
+ * `elapsedSecs` is wall clock since playback began. Nothing can have played for
+ * longer than that, so it caps the read position. A pause or a buffering stall
+ * makes the clock longer than the picture, which errs low — the safe side.
+ *
+ * Without a clock (no player started yet, or a share opened first) the rewound
+ * read position is used alone. Returns null when there is no read to go on.
+ */
+export function watchedPosition(
+  readSecs: number | null,
+  elapsedSecs: number | null,
+  startSecs = 0
+): number | null {
+  if (readSecs === null || !Number.isFinite(readSecs)) return null
+  const rewound = rewindPosition(readSecs)
+  if (elapsedSecs === null || !Number.isFinite(elapsedSecs) || elapsedSecs < 0) return rewound
+  const base = Number.isFinite(startSecs) && startSecs > 0 ? startSecs : 0
+  const byClock = Math.max(0, Math.floor(base + elapsedSecs))
+  return Math.min(rewound, byClock)
 }

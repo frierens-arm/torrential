@@ -11,7 +11,7 @@ import { moveFileToKeepDir } from '../utils/keep.js'
 import { createShareToken, detectLanAddress } from '../utils/lan.js'
 import { probeDurationSecs, remuxPlanFor } from '../utils/remux.js'
 import { estimatePositionSecs } from '../utils/phone.js'
-import { rewindPosition } from '../utils/resume.js'
+import { watchedPosition } from '../utils/resume.js'
 import { parseTvTitle, scopeLabel } from '../utils/tv.js'
 import { metaCachePath } from '../utils/cache.js'
 import { log, logError } from '../utils/log.js'
@@ -300,6 +300,13 @@ export class StreamEngine {
   private durationSecs: number | null = null
   /** Where playback is, in seconds — saved as the resume point on teardown. */
   private positionSecs: number | null = null
+  /** Wall clock of the first byte the player read; caps the resume position. */
+  private playbackStartedAt: number | null = null
+  /**
+   * The head-sized band marked around a resume point, kept so it can be
+   * released once the reader is past it (see prioritiseAt / releaseResumeWindow).
+   */
+  private resumeWindow: { from: number; to: number; endByte: number; stream: boolean } | null = null
   private metaCacheHit = false
   /** Wall clock when start() was called — timing for the debug log. */
   private startedAt = 0
@@ -515,11 +522,15 @@ export class StreamEngine {
   }
 
   /**
-   * Mark a head-sized window at `positionSecs` as critical.
+   * Mark a head-sized window at `positionSecs` as high priority.
    *
    * The normal head-start fetches byte 0; when the player is told to resume at
    * 12:34 that is wasted bandwidth and the real start stays cold. This runs as
    * soon as the duration probe answers, before the player's first read lands.
+   *
+   * The band is registered in resumeWindow so releaseResumeWindow() can drop it
+   * again: unlike the rolling window it never moves, and a band left at
+   * priority 3 pulls bytes the player already has.
    */
   private prioritiseAt(
     torrent: WebTorrentTorrent,
@@ -532,17 +543,52 @@ export class StreamEngine {
     const lastPiece = torrent.pieces.length - 1
     if (pieceLength <= 0 || lastPiece < 0) return
     const ratio = Math.min(1, Math.max(0, positionSecs / durationSecs))
-    const startByte = file.offset + Math.floor(file.length * ratio)
-    const from = Math.floor(startByte / pieceLength)
+    const startInFile = Math.floor(file.length * ratio)
     const headBytes = Math.max(1, Math.min(this.opts.headStartBytes, file.length))
+    const startByte = file.offset + startInFile
+    const from = Math.floor(startByte / pieceLength)
     const to = Math.min(lastPiece, Math.floor((startByte + headBytes - 1) / pieceLength))
     if (from > to) return
+    // A stream selection can be removed by exact match without clipping the
+    // whole-file selection; the plain API is the fallback on webtorrent 2.
+    const selector = torrent as unknown as TurboTorrent
+    const streamSelection =
+      typeof selector._select === 'function' && typeof selector._deselect === 'function'
     try {
-      torrent.select(from, to, 3)
+      if (streamSelection) selector._select?.(from, to, 3, undefined, true)
+      else torrent.select(from, to, 3)
       torrent.critical(from, to)
+      this.resumeWindow = { from, to, endByte: startInFile + headBytes, stream: streamSelection }
     } catch {
-      /* prefetch is best effort */
+      this.resumeWindow = null
     }
+  }
+
+  /**
+   * Drop the resume band once the reader is past it.
+   *
+   * The rolling window follows the playhead, so by the time the reader reaches
+   * the end of the band those bytes are either downloaded or covered by the
+   * window that moved with it. Leaving the band selected only spends bandwidth
+   * behind the picture.
+   */
+  private releaseResumeWindow(playheadByte: number): void {
+    const band = this.resumeWindow
+    const torrent = this.torrent
+    if (!band || !torrent) return
+    if (!Number.isFinite(playheadByte) || playheadByte < band.endByte) return
+    this.resumeWindow = null
+    const selector = torrent as unknown as TurboTorrent
+    try {
+      if (band.stream && typeof selector._deselect === 'function') {
+        selector._deselect(band.from, band.to, true)
+      } else {
+        torrent.deselect(band.from, band.to)
+      }
+    } catch {
+      /* already gone — fine */
+    }
+    log('stream:resume-window-released', { from: band.from, to: band.to, atByte: playheadByte })
   }
 
   /* ---------------------------------------------------------------- *
@@ -571,6 +617,8 @@ export class StreamEngine {
     this.phoneBytesPerSec = null
     this.durationSecs = null
     this.positionSecs = null
+    this.playbackStartedAt = null
+    this.resumeWindow = null
     this.phase = 'connecting'
     this.metaCacheHit = false
     this.emitStats()
@@ -890,10 +938,19 @@ export class StreamEngine {
         this.phoneBytesPerSec = snap.remoteBytesPerSec
         this.bufferAheadSecs = snap.bufferAheadSecs
         // Where playback is, for the resume point at teardown. The phone clock
-        // is exact; the socket position is the reader's, so take a little back.
+        // is exact. The socket position is the reader's and runs ahead of the
+        // picture by the player's cache (mpv reads up to 90 s), so the wall
+        // clock since the first read caps it: the picture cannot be further
+        // along than the time playback has had.
         const fromBytes = estimatePositionSecs(snap.playheadByte, size, this.durationSecs)
+        if (this.playbackStartedAt === null && snap.playheadByte > 0) {
+          this.playbackStartedAt = Date.now()
+        }
+        const elapsedSecs =
+          this.playbackStartedAt !== null ? (Date.now() - this.playbackStartedAt) / 1000 : null
         this.positionSecs =
-          this.phonePositionSecs ?? (fromBytes !== null ? rewindPosition(fromBytes) : null)
+          this.phonePositionSecs ?? watchedPosition(fromBytes, elapsedSecs, this.opts.startAtSecs ?? 0)
+        this.releaseResumeWindow(snap.playheadByte)
         if (snap.bufferAheadSecs !== null && snap.bufferAheadSecs < 10 && this.phase === 'streaming') {
           if (!this.stallWarned) {
             this.stallWarned = true

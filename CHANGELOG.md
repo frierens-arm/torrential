@@ -3,6 +3,32 @@
 Notable changes to **torrential**. The CLI flags and `config.json` keys are the
 public surface; anything marked *internal* can change without notice.
 
+## 2.4.1 — 2026-12-10
+
+A resume accuracy fix. Nothing new to learn: the point that is saved is now
+where the picture was, not where the player's reader had got to.
+
+### Fixed
+- **A resume could land up to a minute past where playback stopped.** The
+desktop point came from the reader's HTTP position, and mpv is launched with
+`--cache-secs=90`, so the reader sat a minute or more ahead of the picture.
+`watchedPosition()` now saves the lower of two bounds: the read position minus
+`RESUME_REWIND_SECS` (20 s), and wall clock since the player's first read — the
+picture cannot be further along than the time playback has had. Erring low on a
+pause or a stall is deliberate: replaying a few seconds beats skipping past
+the scene you stopped in.
+- **The priority band made for the resume point was never released.** It is a
+head-sized selection at priority 3 that does not move with the playhead, so
+after a minute it pulled bytes already behind the picture and competed with the
+rolling window. It is now deselected as soon as the reader passes its end
+(`releaseResumeWindow`); the band also uses a removable stream selection when
+the engine supports it, so the whole-file selection is never clipped.
+- **The save path had no test.** `test/resume-save.test.ts` drives the whole
+chain: read position and clock → `watchedPosition()` → `recordProgress()` →
+`saveState()` → `loadState()` → `resumeOffer()`, including the 90 s readahead
+case, a resumed stream's start offset, and a different encode of the same
+episode.
+
 ## 2.4.0 — 2026-12-10
 
 Resume playback. Stop an episode halfway, close the player, come back — the
