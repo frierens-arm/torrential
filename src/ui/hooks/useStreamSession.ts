@@ -86,7 +86,7 @@ export interface StreamSession {
   /** "saved → …" note from a --keep teardown, shown on the search screen. */
   keepNote: string | null
   clearKeepNote: () => void
-  beginStream: (torrentId: string, target?: StreamTarget) => void
+  beginStream: (torrentId: string, target?: StreamTarget, startAtSecs?: number | null) => void
   teardownStream: () => Promise<void>
   selectFile: (fileIndex: number) => void
   /** Full app shutdown: player, engine, shared client, then exit Ink. */
@@ -352,7 +352,7 @@ export function useStreamSession(opts: UseStreamSessionOptions): StreamSession {
     if (next && next !== current.host) startPhoneShare(next)
   }, [startPhoneShare])
 
-  const beginStream = useCallback((torrentId: string, target: StreamTarget = { kind: 'auto' }): void => {
+  const beginStream = useCallback((torrentId: string, target: StreamTarget = { kind: 'auto' }, startAtSecs: number | null = null): void => {
     const o = optsRef.current
     setStats(null)
     setPlayer(null)
@@ -375,6 +375,7 @@ export function useStreamSession(opts: UseStreamSessionOptions): StreamSession {
       headStartBytes: o.config.head_start_mb * 1_000_000,
       tailPrefetchBytes: o.config.tail_prefetch_mb * 1_000_000,
       windowSecs: o.config.window_secs,
+      startAtSecs,
       preferLan: o.phone === true
     })
     engineRef.current = engine
@@ -394,7 +395,7 @@ export function useStreamSession(opts: UseStreamSessionOptions): StreamSession {
         startPhoneShare()
         return
       }
-      launchDesktopPlayer(info.url)
+      launchDesktopPlayer(info.url, startAtSecs)
     })
 
     engine.start(torrentId, target).catch(() => {

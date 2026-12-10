@@ -20,6 +20,23 @@ export interface WatchedEntry {
   episode: number
   /** ISO timestamp of the last time this episode was streamed. */
   at: string
+  /** Where playback stopped, for "resume at 12:34". */
+  resume?: ResumePoint
+}
+
+/**
+ * A saved playback point. Deliberately tied to one release: a different
+ * encode of the same episode starts from the top (see utils/resume.ts).
+ */
+export interface ResumePoint {
+  /** Seconds of the file watched when playback stopped. */
+  positionSecs: number
+  /** File length at save time; null when the duration probe was unavailable. */
+  durationSecs: number | null
+  /** Torrent display name — the same-release check. */
+  torrent: string
+  /** File that played (season packs have many). */
+  fileName: string
 }
 
 export interface SessionState {
@@ -60,6 +77,18 @@ function isWatchedEntry(value: unknown): value is WatchedEntry {
   )
 }
 
+/** A resume point that came off disk, validated field by field. */
+function isResumePoint(value: unknown): value is ResumePoint {
+  if (typeof value !== 'object' || value === null) return false
+  const point = value as Record<string, unknown>
+  if (typeof point.positionSecs !== 'number' || !Number.isFinite(point.positionSecs)) return false
+  if (point.positionSecs <= 0) return false
+  const durationOk =
+    point.durationSecs === null ||
+    (typeof point.durationSecs === 'number' && Number.isFinite(point.durationSecs) && point.durationSecs > 0)
+  return durationOk && typeof point.torrent === 'string' && typeof point.fileName === 'string'
+}
+
 /**
  * Validate anything that came off disk. Unknown shapes are dropped rather
  * than repaired, so a hand-mangled state.json degrades to "no history"
@@ -80,7 +109,12 @@ export function normalizeState(raw: unknown): SessionState {
   const watched: Record<string, WatchedEntry> = {}
   if (typeof input.watched === 'object' && input.watched !== null && !Array.isArray(input.watched)) {
     for (const [key, entry] of Object.entries(input.watched as Record<string, unknown>)) {
-      if (key.trim().length > 0 && isWatchedEntry(entry)) watched[key] = entry
+      if (key.trim().length === 0 || !isWatchedEntry(entry)) continue
+      // A broken resume point is dropped on its own: the episode history is
+      // still useful, and a half-valid offset would be worse than none.
+      const clean: WatchedEntry = { season: entry.season, episode: entry.episode, at: entry.at }
+      if (isResumePoint(entry.resume)) clean.resume = entry.resume
+      watched[key] = clean
     }
   }
 
@@ -122,14 +156,66 @@ export function pushHistory(state: SessionState, query: string, limit = HISTORY_
 export function recordWatched(
   state: SessionState,
   seriesKey: string,
-  entry: Omit<WatchedEntry, 'at'>,
+  entry: Omit<WatchedEntry, 'at' | 'resume'>,
   now = new Date()
 ): SessionState {
   const key = seriesKey.trim()
   if (key.length === 0) return state
+  // Opening the SAME episode again must not erase its saved point before the
+  // stream starts (the player may fail and the offset would be lost). A new
+  // episode starts clean.
+  const previous = state.watched[key]
+  const resume =
+    previous && previous.season === entry.season && previous.episode === entry.episode
+      ? previous.resume
+      : undefined
   const watched = capWatched({
     ...state.watched,
-    [key]: { season: entry.season, episode: entry.episode, at: now.toISOString() }
+    [key]: {
+      season: entry.season,
+      episode: entry.episode,
+      at: now.toISOString(),
+      ...(resume ? { resume } : {})
+    }
+  })
+  return { ...state, watched }
+}
+
+/**
+ * Record where playback stopped for the episode that was streaming.
+ * Called at teardown and on ctrl+c; a failed or empty stream writes nothing.
+ */
+export function recordProgress(
+  state: SessionState,
+  seriesKey: string,
+  entry: {
+    season: number | null
+    episode: number
+    positionSecs: number
+    durationSecs: number | null
+    torrent: string
+    fileName: string
+  },
+  now = new Date()
+): SessionState {
+  const key = seriesKey.trim()
+  if (key.length === 0) return state
+  if (!Number.isFinite(entry.positionSecs) || entry.positionSecs <= 0) return state
+  const durationOk =
+    entry.durationSecs !== null && Number.isFinite(entry.durationSecs) && entry.durationSecs > 0
+  const watched = capWatched({
+    ...state.watched,
+    [key]: {
+      season: entry.season,
+      episode: entry.episode,
+      at: now.toISOString(),
+      resume: {
+        positionSecs: entry.positionSecs,
+        durationSecs: durationOk ? entry.durationSecs : null,
+        torrent: entry.torrent.slice(0, 300),
+        fileName: entry.fileName.slice(0, 300)
+      }
+    }
   })
   return { ...state, watched }
 }

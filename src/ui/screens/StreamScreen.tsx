@@ -192,7 +192,7 @@ export function StreamScreen({
               </Text>
               {phone.startAtSecs !== null && (
                 <Text dimColor color={THEME.subtle}>
-                  mirrored at {formatClock(phone.startAtSecs)} — the stream never stopped
+                  starts at {formatClock(phone.startAtSecs)} — the stream never stopped
                 </Text>
               )}
             </>
@@ -264,6 +264,13 @@ export function StreamScreen({
         <Text color={THEME.violet}>]</Text>
         <Text> {pct}%</Text>
         <Text dimColor> cached</Text>
+        {stats.positionSecs !== null && stats.positionSecs > 0 && (
+          <Text dimColor color={THEME.subtle}>
+            {' '}
+            · at {formatClock(stats.positionSecs)}
+            {stats.durationSecs !== null ? ` / ${formatClock(stats.durationSecs)}` : ''}
+          </Text>
+        )}
       </Box>
 
       {/* live stats grid */}

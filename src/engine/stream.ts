@@ -11,6 +11,7 @@ import { moveFileToKeepDir } from '../utils/keep.js'
 import { createShareToken, detectLanAddress } from '../utils/lan.js'
 import { probeDurationSecs, remuxPlanFor } from '../utils/remux.js'
 import { estimatePositionSecs } from '../utils/phone.js'
+import { rewindPosition } from '../utils/resume.js'
 import { parseTvTitle, scopeLabel } from '../utils/tv.js'
 import { metaCachePath } from '../utils/cache.js'
 import { log, logError } from '../utils/log.js'
@@ -62,6 +63,11 @@ export interface EngineOptions {
   tailPrefetchBytes: number
   /** Rolling window target in seconds of video ahead of the playhead. */
   windowSecs: number
+  /**
+   * Where playback should start, in seconds (resume). The desktop player gets
+   * the seek flag; a phone share that starts first uses the same point.
+   */
+  startAtSecs?: number | null
   /** --phone: bind all interfaces up front so the LAN can reach the stream. */
   preferLan?: boolean
   /** Filled in by start() — used for stat snapshots before metadata lands. */
@@ -292,6 +298,8 @@ export class StreamEngine {
   private phoneBytesPerSec: number | null = null
   /** Duration of the served file, for byte → timestamp hand-offs. */
   private durationSecs: number | null = null
+  /** Where playback is, in seconds — saved as the resume point on teardown. */
+  private positionSecs: number | null = null
   private metaCacheHit = false
   /** Wall clock when start() was called — timing for the debug log. */
   private startedAt = 0
@@ -335,11 +343,16 @@ export class StreamEngine {
     // only knows bytes, so the timestamp is the playhead mapped through the
     // file's duration (probed at start; null means "start from the beginning").
     const snap = turbo.getSnapshot()
-    const startAtSecs = estimatePositionSecs(
-      snap.remotePositionSecs ?? snap.playheadByte,
-      this.targetFile.length,
-      this.durationSecs
-    )
+    const mirrored = snap.remotePositionSecs ?? this.positionSecs
+    // A resume offset is the floor: before the player has read a byte the
+    // socket still says 0, so the phone must open where the episode was left.
+    const requested = this.opts.startAtSecs ?? 0
+    const startAtSecs =
+      mirrored !== null && mirrored > requested
+        ? Math.floor(mirrored)
+        : requested > 0
+          ? Math.floor(requested)
+          : null
     // Containers a phone cannot demux are remuxed live when ffmpeg exists:
     // video copied, audio → AAC, straight into the response. No disk, no
     // re-encode, no second copy of the file.
@@ -396,6 +409,8 @@ export class StreamEngine {
       phoneDurationSecs: this.phoneDurationSecs,
       phonePaused: this.phonePaused,
       phoneBytesPerSec: this.phoneBytesPerSec,
+      positionSecs: this.positionSecs,
+      durationSecs: this.durationSecs,
       awaitingFile: this.awaitingFile,
       files: this.awaitingFile ? (this.fileInfos ?? undefined) : undefined,
       backend: 'torrent',
@@ -499,6 +514,37 @@ export class StreamEngine {
     }
   }
 
+  /**
+   * Mark a head-sized window at `positionSecs` as critical.
+   *
+   * The normal head-start fetches byte 0; when the player is told to resume at
+   * 12:34 that is wasted bandwidth and the real start stays cold. This runs as
+   * soon as the duration probe answers, before the player's first read lands.
+   */
+  private prioritiseAt(
+    torrent: WebTorrentTorrent,
+    file: WebTorrentFile,
+    durationSecs: number,
+    positionSecs: number
+  ): void {
+    if (positionSecs <= 0 || durationSecs <= 0) return
+    const pieceLength = torrent.pieceLength > 0 ? torrent.pieceLength : 0
+    const lastPiece = torrent.pieces.length - 1
+    if (pieceLength <= 0 || lastPiece < 0) return
+    const ratio = Math.min(1, Math.max(0, positionSecs / durationSecs))
+    const startByte = file.offset + Math.floor(file.length * ratio)
+    const from = Math.floor(startByte / pieceLength)
+    const headBytes = Math.max(1, Math.min(this.opts.headStartBytes, file.length))
+    const to = Math.min(lastPiece, Math.floor((startByte + headBytes - 1) / pieceLength))
+    if (from > to) return
+    try {
+      torrent.select(from, to, 3)
+      torrent.critical(from, to)
+    } catch {
+      /* prefetch is best effort */
+    }
+  }
+
   /* ---------------------------------------------------------------- *
    * Lifecycle
    * ---------------------------------------------------------------- */
@@ -524,6 +570,7 @@ export class StreamEngine {
     this.phonePaused = false
     this.phoneBytesPerSec = null
     this.durationSecs = null
+    this.positionSecs = null
     this.phase = 'connecting'
     this.metaCacheHit = false
     this.emitStats()
@@ -756,6 +803,11 @@ export class StreamEngine {
     if (endpoint) {
       void probeDurationSecs(endpoint).then(secs => {
         this.durationSecs = secs
+        // A resumed stream starts in the middle of the file: fetch that window
+        // first instead of waiting for the player's first Range request.
+        if (secs !== null && this.torrent && !this.stopping) {
+          this.prioritiseAt(this.torrent, file, secs, this.opts.startAtSecs ?? 0)
+        }
         log('stream:duration', { secs })
       })
     }
@@ -837,6 +889,11 @@ export class StreamEngine {
         this.phonePaused = snap.remotePaused && this.phonePositionSecs !== null
         this.phoneBytesPerSec = snap.remoteBytesPerSec
         this.bufferAheadSecs = snap.bufferAheadSecs
+        // Where playback is, for the resume point at teardown. The phone clock
+        // is exact; the socket position is the reader's, so take a little back.
+        const fromBytes = estimatePositionSecs(snap.playheadByte, size, this.durationSecs)
+        this.positionSecs =
+          this.phonePositionSecs ?? (fromBytes !== null ? rewindPosition(fromBytes) : null)
         if (snap.bufferAheadSecs !== null && snap.bufferAheadSecs < 10 && this.phase === 'streaming') {
           if (!this.stallWarned) {
             this.stallWarned = true
@@ -853,6 +910,7 @@ export class StreamEngine {
         this.phonePositionSecs = null
         this.phonePaused = false
         this.phoneBytesPerSec = null
+        this.positionSecs = null
       }
 
       this.emitStats()

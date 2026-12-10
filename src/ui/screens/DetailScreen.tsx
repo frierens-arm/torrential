@@ -4,6 +4,8 @@ import { useInput } from 'ink'
 import type { SearchResult, StreamTarget } from '../../types.js'
 import { PROVIDER_SHORT, THEME } from '../../constants.js'
 import { formatBytes, qualityBadge, seedColor } from '../../utils/format.js'
+import { formatClock } from '../../utils/phone.js'
+import type { ResumeOffer } from '../../utils/resume.js'
 import { Spinner } from '../components/Spinner.js'
 import { useTerminalSize } from '../hooks/useTerminal.js'
 
@@ -17,8 +19,18 @@ export interface DetailScreenProps {
   contextLabel: string
   /** Which file inside the torrent the engine should stream. */
   target: StreamTarget
-  /** Called with the resolved magnet when the user confirms streaming. */
-  onStream: (result: SearchResult, magnet: string, target: StreamTarget) => void
+  /**
+   * Called with the resolved magnet when the user confirms streaming.
+   * `startAtSecs` is the resume point, or null to start from the top.
+   */
+  onStream: (
+    result: SearchResult,
+    magnet: string,
+    target: StreamTarget,
+    startAtSecs?: number | null
+  ) => void
+  /** Saved playback point for this candidate, when one is worth offering. */
+  resume?: ResumeOffer | null
   /** Supplemental smart-search indicator ("hunting S02E05…"). */
   hunting?: string | null
   /** Continuity line ("finished E01 — next up E02 · ⏎ to play"). */
@@ -38,6 +50,7 @@ export function DetailScreen({
   contextLabel,
   target,
   onStream,
+  resume,
   hunting,
   note,
   onBack
@@ -90,7 +103,13 @@ export function DetailScreen({
 
   useInput((input, key) => {
     if (key.return) {
-      if (status === 'ok' && magnet && result) onStream(result, magnet, target)
+      // A saved point is the default: you came back to continue.
+      if (status === 'ok' && magnet && result) onStream(result, magnet, target, resume?.positionSecs ?? null)
+      return
+    }
+    if (input === 'r' && resume) {
+      // Start over: same torrent, no seek.
+      if (status === 'ok' && magnet && result) onStream(result, magnet, target, null)
       return
     }
     if (input === 'n') {
@@ -210,6 +229,19 @@ export function DetailScreen({
           )}
         </Box>
 
+        {resume && (
+          <Box marginTop={1}>
+            <Text color={labelColor}>{padRight('resume', 10)}</Text>
+            <Text color={THEME.green} bold>
+              at {formatClock(resume.positionSecs)}
+            </Text>
+            {resume.progress !== null && (
+              <Text dimColor> · {Math.round(resume.progress * 100)}% watched</Text>
+            )}
+            <Text dimColor> — ⏎ continues · r starts over</Text>
+          </Box>
+        )}
+
         <Box marginTop={1}>
           <Text color={labelColor}>{padRight('magnet', 10)}</Text>
           {status === 'resolving' && (
@@ -257,7 +289,12 @@ export function DetailScreen({
 
       <Box marginTop={1} paddingLeft={1}>
         <Text dimColor>
-          <Text color={THEME.violet}>⏎</Text> stream now ·{' '}
+          <Text color={THEME.violet}>⏎</Text> {resume ? 'continue' : 'stream now'} ·{' '}
+          {resume ? (
+            <>
+              <Text color={THEME.violet}>r</Text> start over ·{' '}
+            </>
+          ) : null}
           {torrents.length > 1 ? (
             <>
               <Text color={THEME.violet}>n/p</Text> next/prev torrent ·{' '}

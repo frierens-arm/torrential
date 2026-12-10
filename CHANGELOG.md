@@ -3,6 +3,51 @@
 Notable changes to **torrential**. The CLI flags and `config.json` keys are the
 public surface; anything marked *internal* can change without notice.
 
+## 2.4.0 — 2026-12-10
+
+Resume playback. Stop an episode halfway, close the player, come back — the
+pre-flight card offers `resume at 12:34` instead of starting at 0:00.
+
+### Added
+- **Resume at the second you stopped.** `state.json` now keeps a playback
+  point next to the last-watched episode: the offset, the file length, the
+  release name and the file that played. Teardown writes it (player closed,
+  `q`, or `ctrl+c`), so quitting half-way is the normal path, not a lost
+  session.
+- **The pre-flight card offers it.** `⏎` continues from the saved point, `r`
+  starts over, and the line reads `resume at 12:34 · 28% watched`. Cycling
+  with `n`/`p` shows it only on the release that was actually watched: a
+  different encode of the same episode starts from the top.
+- **Explicit start-over rules, not a guess.** A point under 30 s was barely
+  started; 90% watched or under a minute left ends before the player can
+  settle — both start over. Without a saved duration the card still offers the
+  clock, just not the percentage.
+- **The phone starts where the episode was left.** A share opened before the
+  desktop player reads a byte uses the saved point, and a resumed stream marks
+  that window as critical as soon as the duration probe answers, so the swarm
+  fetches around 12:34 instead of the first 4 MB.
+- **The stream screen shows the playback clock** (`at 12:34 / 45:00`) next to
+  the cache bar, so the point being saved is visible while it happens.
+- `src/utils/resume.ts` holds the pure rules: same-release matching, the
+  min/finished/remaining thresholds and the readahead rewind.
+
+### Changed
+- `state.json` entries can carry a `resume` object. Older files load
+  unchanged; a broken resume object is dropped on its own, keeping the
+  episode history.
+- Re-opening the SAME episode no longer clears its saved point before the new
+  attempt starts — a stream that fails to launch keeps the old offset.
+- The phone share block reads `starts at 12:34` instead of `mirrored at`,
+  because a resume share is not a mirror.
+
+### Known limits
+- Resume needs `ffprobe` (ships with ffmpeg). Without it bytes cannot become
+  seconds, so no point is saved and the card stays as it was.
+- The desktop point comes from the reader's HTTP position, which runs ahead of
+  the picture by the player's buffer. `RESUME_REWIND_SECS` (20 s) is taken back
+  so a resume replays a little instead of skipping any. The phone's clock is
+  exact.
+
 ## 2.3.1 — 2026-11-28
 
 A phone-hand-off release. Nothing here changes how a torrent is searched or

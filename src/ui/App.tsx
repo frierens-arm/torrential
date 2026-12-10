@@ -22,7 +22,16 @@ import {
   type SeriesSummary
 } from '../utils/tv.js'
 import { classifyQuery, classifyTitle, voteKind } from '../utils/classify.js'
-import { lastWatchedFor, loadState, pushHistory, recordWatched, saveState, type SessionState } from '../utils/state.js'
+import {
+  lastWatchedFor,
+  loadState,
+  pushHistory,
+  recordProgress,
+  recordWatched,
+  saveState,
+  type SessionState
+} from '../utils/state.js'
+import { resumeOffer } from '../utils/resume.js'
 import { planPlaybackReturn } from '../utils/playback.js'
 import { SearchScreen } from './screens/SearchScreen.js'
 import { SeriesScreen } from './screens/SeriesScreen.js'
@@ -143,6 +152,15 @@ export function App({
   const seriesRef = useRef<SeriesData | null>(null)
   const progressRef = useRef(0)
   const lastPlayedRef = useRef<{ seriesKey: string; season: number | null; episode: number } | null>(null)
+  /** Live playback clock + file identity, for the resume point saved on stop. */
+  const positionRef = useRef<number | null>(null)
+  const durationRef = useRef<number | null>(null)
+  const streamInfoRef = useRef<{ torrent: string | null; fileName: string | null }>({
+    torrent: null,
+    fileName: null
+  })
+  const sessionStateRef = useRef(sessionState)
+  sessionStateRef.current = sessionState
   modeRef.current = mode
   detailRef.current = detail
   movieDetailIndexRef.current = movieDetailIndex
@@ -232,6 +250,25 @@ export function App({
     return bucket ? torrentsForEpisode(bucket, detail.episode) : []
   }, [detail, currentSeries])
 
+  /**
+   * "resume at 12:34" for the pre-flight card.
+   *
+   * Only when the saved point belongs to this episode AND this exact release:
+   * cycling with n/p shows the line on the torrent that was watched, and a
+   * different encode of the same episode starts from the top.
+   */
+  const resumeForCard = useMemo(() => {
+    if (!detail || detail.episode === null || !currentSeries) return null
+    if (detailTorrents.length === 0) return null
+    const entry = sessionState.watched[currentSeries.key]
+    if (!entry || entry.episode !== detail.episode) return null
+    const season = detail.ref.kind === 'season' ? detail.ref.season : null
+    if (entry.season !== season) return null
+    const result = detailTorrents[Math.min(detail.index, detailTorrents.length - 1)]
+    if (!result) return null
+    return resumeOffer(entry, result.title)
+  }, [detail, currentSeries, detailTorrents, sessionState.watched])
+
   const seasonLabel = (ref: SeasonRef, data: SeriesData | null): string => {
     if (ref.kind === 'complete') return 'Complete series packs'
     if (ref.kind === 'unsorted') return 'Episodes (no season tag)'
@@ -245,6 +282,33 @@ export function App({
    * Streaming lifecycle (hooks/useStreamSession)
    * ------------------------------------------------------------------ */
 
+  /**
+   * Save the playback point for the episode that was streaming.
+   *
+   * Runs on teardown (player closed, q, phone stopped) and on ctrl+c, so a
+   * stream quit halfway still offers "resume at 12:34" next time. Nothing is
+   * written when the engine never measured a position — without ffprobe bytes
+   * cannot become seconds, and a guess would be worse than no offer.
+   */
+  const persistResume = useCallback((): void => {
+    const last = lastPlayedRef.current
+    const positionSecs = positionRef.current
+    const torrent = streamInfoRef.current.torrent
+    if (!last || positionSecs === null || positionSecs < 1 || !torrent) return
+    const next = recordProgress(sessionStateRef.current, last.seriesKey, {
+      season: last.season,
+      episode: last.episode,
+      positionSecs,
+      durationSecs: durationRef.current,
+      torrent,
+      fileName: streamInfoRef.current.fileName ?? ''
+    })
+    if (next === sessionStateRef.current) return
+    sessionStateRef.current = next
+    saveState(next)
+    setSessionState(next)
+  }, [])
+
   const stream = useStreamSession({
     config,
     host,
@@ -255,6 +319,11 @@ export function App({
     keep,
     onBegin: () => setScreen('stream'),
     onStreamed: (_torrentId, target: StreamTarget) => {
+      // A fresh stream starts with a clean slate: the point from the previous
+      // one has been persisted already, and must not leak into this episode.
+      positionRef.current = null
+      durationRef.current = null
+      streamInfoRef.current = { torrent: null, fileName: null }
       // A movie / magnet / pack stream must never trigger next-episode logic.
       if (target.kind !== 'episode') {
         lastPlayedRef.current = null
@@ -269,6 +338,9 @@ export function App({
       setSessionState(prev => recordWatched(prev, ctx.seriesKey, { season, episode: target.episode }))
     },
     onTeardown: () => {
+      // Persist BEFORE the routing below: a finished episode clears the last
+      // played marker, and a failed stream still has the old point intact.
+      persistResume()
       // A finished episode returns to the EPISODE GRID, not the torrent
       // pre-flight card: after watching you want the next episode, not
       // another pack listing for the one you just finished. Bailing out
@@ -339,7 +411,13 @@ export function App({
   } = stream
 
   useEffect(() => {
-    if (stats) progressRef.current = stats.progress
+    if (!stats) return
+    progressRef.current = stats.progress
+    positionRef.current = stats.positionSecs
+    durationRef.current = stats.durationSecs
+    if (stats.fileName) {
+      streamInfoRef.current = { torrent: stats.title, fileName: stats.fileName }
+    }
   }, [stats])
 
   /* Persist history / last-watched. Failures are logged and ignored. */
@@ -529,8 +607,8 @@ export function App({
 
   /* ── detail → stream ── */
   const streamResult = useCallback(
-    (result: SearchResult, magnet: string, target: StreamTarget): void => {
-      beginStream(result.magnet ?? magnet, target)
+    (result: SearchResult, magnet: string, target: StreamTarget, startAtSecs: number | null = null): void => {
+      beginStream(result.magnet ?? magnet, target, startAtSecs)
     },
     [beginStream]
   )
@@ -571,9 +649,15 @@ export function App({
    * Global shutdown (ctrl+c in-TUI + SIGINT from cli.ts)
    * ------------------------------------------------------------------ */
 
+  /** ctrl+c / SIGINT must save the resume point before the engine goes away. */
+  const shutdownWithResume = useCallback(async (): Promise<void> => {
+    persistResume()
+    await shutdown()
+  }, [persistResume, shutdown])
+
   useEffect(() => {
-    onRegisterShutdown(shutdown)
-  }, [onRegisterShutdown, shutdown])
+    onRegisterShutdown(shutdownWithResume)
+  }, [onRegisterShutdown, shutdownWithResume])
 
   useInput((input, key) => {
     if (key.ctrl && (input === 'c' || input === '\x03')) {
@@ -723,6 +807,7 @@ export function App({
                   episode: detail.episode
                 }
           }
+          resume={resumeForCard}
           onStream={streamResult}
           hunting={hunting}
           note={nextNote}

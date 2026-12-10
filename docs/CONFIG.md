@@ -274,7 +274,7 @@ machine-managed and safe to delete:
 
 | File | What it is |
 |---|---|
-| `state.json` (same directory) | Recent searches (20) and the last episode streamed from each series (200 series max). Deleting it only forgets your place; nothing else changes. |
+| `state.json` (same directory) | Recent searches (20), the last episode streamed from each series (200 series max), and the resume point for that episode (offset, file length, release name). Deleting it only forgets your place; nothing else changes. |
 | `<cache dir>/torrential.log` | Debug log. Only created with `--debug`, `TORRENTIAL_DEBUG=1` or `TORRENTIAL_LOG=<path>`. Truncated at 2 MB, never written to the TUI. |
 | `<cache dir>/meta/*.torrent` | Metadata cache for instant re-streams. Pruned at boot: entries untouched for 30 days are dropped, and the directory is capped at 300 files. |
 

@@ -81,6 +81,10 @@ seeding. No phone app, no copy, no download.
 - **Continuity** — recent searches are recalled with `↑`/`↓`, the last episode
   streamed from a season is preselected and marked `▶`, and a finished episode
   offers the next one (`⏎`).
+- **Resume where you stopped** — the pre-flight card offers
+  `resume at 12:34 · 28% watched`; `⏎` continues and `r` starts over. A file
+  that is almost finished, or a different release of the same episode, starts
+  from the top. Needs `ffprobe` (ships with ffmpeg) to turn bytes into a clock.
 - **Eight skins** — `rain`, `matrix`, `sunset`, `ocean`, `ember`, `candy`,
   `amber`, `mono`. `--theme matrix` for one session, `/theme` for a live picker.
 
@@ -218,7 +222,8 @@ file cannot eat the bandwidth the desktop player needs.
 | Key | Action |
 |---|---|
 | `j` / `k`, `↑` / `↓` | move the selection |
-| `⏎` | open the row: series → seasons → episodes → pre-flight → stream (also applies a skin in the picker) |
+| `⏎` | open the row: series → seasons → episodes → pre-flight → stream (also applies a skin in the picker); on a saved episode it resumes |
+| `r` | on the pre-flight card: start over instead of resuming |
 | `n` / `p` | cycle next / previous torrent on the pre-flight card |
 | `g` / `G` | jump to top / bottom |
 | `PgUp` / `PgDn` | page through long lists |
@@ -260,8 +265,9 @@ Phone sharing is session state, not configuration: `--phone` and `--lan-ip` are
 per-run flags and add no config keys. Every persisted option (timeouts,
 piece-window tuning, 1337x mirrors, per-player flags) is documented in
 **[docs/CONFIG.md](docs/CONFIG.md)**. Two siblings are
-machine-managed and safe to delete: `state.json` (search history + last-watched
-episodes) and `<cache>/torrential.log` (only written with `--debug`).
+machine-managed and safe to delete: `state.json` (search history, last-watched
+episodes, and the resume point of each) and `<cache>/torrential.log` (only
+written with `--debug`).
 
 ## How streaming works
 
@@ -289,6 +295,7 @@ Common cases:
 | `could not start the local stream server` | Port in use — set `port` (torrential also probes nearby ports). |
 | `no player found` | Install mpv/VLC or set `default_player` / `--player`. |
 | A movie search opened the series view | Re-run with `--mode movies`. |
+| No `resume at 12:34` on an episode you stopped | `ffprobe` is missing (it ships with ffmpeg), the release is a different one, or the file was ~finished — all three start from the top by design. |
 | Phone cannot load the QR URL | Run `--doctor` first. On macOS, allow your terminal in Privacy and Security → Local Network — without it the OS drops incoming LAN connections silently. Also disable router client/AP isolation and avoid guest SSIDs. |
 | `phone share: no LAN IPv4 address found` | No routable LAN address was detected (VPN-only or unusual adapter). Pass `--lan-ip <your-computer-ip>`; the stream URL is printed under the QR as a fallback. |
 | QR address looks wrong (VPN, second NIC) | Press `a` on the stream screen to re-share on the next detected address, or relaunch with `--phone --lan-ip 192.168.1.42`. |

@@ -1,3 +1,3 @@
-export const VERSION = '2.3.1'
+export const VERSION = '2.4.0'
 export const NAME = 'torrential'
 export const TAGLINE = 'hunt the episode · stream the storm'

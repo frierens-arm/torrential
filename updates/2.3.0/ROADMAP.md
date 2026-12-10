@@ -17,17 +17,13 @@ Why it needs its own release: the engine currently selects exactly one video
 file, so this is the first change to the "one active file" assumption in
 `engine/stream.ts`, and the phone page needs a second range-served resource.
 
-### Resume position per episode — **position bridge shipped in 2.3.1**
-`state.json` already remembers the last-watched episode per series, and 2.3.1
-added the missing half: the phone reports its clock, the engine can map the
-playhead's bytes onto a timestamp, and the desktop player resumes at it. What
-is still open is *persistence* — writing that offset into `state.json` at
-teardown and offering "resume at 12:34" on the pre-flight card, with the
-same-file / ≥90%-watched sanity rule described below.
-
-Why it needs its own release: it touches the teardown ordering that 2.2.0
-established for phone hand-off, and a stale offset is worse than none — it
-needs a sanity rule (same file, ≥90% watched → start over).
+### Resume position per episode — **shipped in 2.4.0**
+2.3.1 added the position bridge (the phone reports its clock, the engine maps
+the playhead's bytes onto a timestamp). 2.4.0 closed it: the offset is written
+to `state.json` at teardown (and on ctrl+c), the pre-flight card offers
+`resume at 12:34`, `r` starts over, and the same-release / 30 s / ≥90% /
+< 60 s-left rules live in `src/utils/resume.ts`. Details in
+`updates/2.4.0/README.md`.
 
 ### Phone playhead in the TUI — **shipped in 2.3.1**
 The turbo snapshot now carries `remotePlayheadByte` / `remoteLastReadAt`, and

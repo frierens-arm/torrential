@@ -46,6 +46,19 @@ const movies = [
   movie('m3', 'Oppenheimer (2023) 4K UHD REMUX', 60)
 ]
 
+const episode: SearchResult = {
+  id: 'e1',
+  provider: 'piratebay',
+  title: 'Breaking.Bad.S01E03.720p.WEB-DL',
+  seeders: 90,
+  leechers: 4,
+  sizeBytes: 1_100_000_000,
+  quality: { resolution: '720p' },
+  show: 'Breaking Bad',
+  scope: { kind: 'episode', season: 1, episode: 3 },
+  scopeLabel: 'S01E03'
+}
+
 /* ── 1. movie list with rows ── */
 const list = render(
   <MovieResultsScreen
@@ -106,7 +119,27 @@ const detailOut = detail.lastFrame()
 check('renders movie context label', detailOut.includes('movie · 2023'), detailOut)
 check('renders torrent title', detailOut.includes('Oppenheimer'))
 check('auto target describes whole-torrent streaming', detailOut.includes('multi-file packs open a file picker'), detailOut)
+check('offers no resume for a movie', !detailOut.includes('resume'), detailOut)
 detail.unmount()
+
+/* ── 3b. episode pre-flight card with a saved playback point ── */
+const resumeCard = render(
+  <DetailScreen
+    torrents={[episode]}
+    index={0}
+    onIndex={() => {}}
+    contextLabel="Breaking Bad · S01E03"
+    target={{ kind: 'episode', season: 1, episode: 3 }}
+    resume={{ positionSecs: 754, durationSecs: 2760, progress: 754 / 2760 }}
+    onStream={() => {}}
+  />
+)
+const resumeOut = resumeCard.lastFrame() ?? ''
+check('offers resume at the saved clock', resumeOut.includes('12:34'), resumeOut)
+check('shows how much was watched', resumeOut.includes('27%'), resumeOut)
+check('offers continue and start over', resumeOut.includes('continues') && resumeOut.includes('starts over'), resumeOut)
+check('enter continues and r starts over', resumeOut.includes('continue') && resumeOut.includes('r'), resumeOut)
+resumeCard.unmount()
 
 /* ── 4. stream screen with the phone QR ── */
 const SHARE_URL = 'http://192.168.1.42:8000/p/abcd2345'
@@ -137,6 +170,8 @@ const stats: StreamStats = {
   phoneDurationSecs: null,
   phonePaused: false,
   phoneBytesPerSec: null,
+  positionSecs: 754,
+  durationSecs: 2700,
   awaitingFile: false,
   backend: 'torrent'
 }

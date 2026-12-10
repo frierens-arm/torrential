@@ -10,6 +10,7 @@ import {
   loadState,
   normalizeState,
   pushHistory,
+  recordProgress,
   recordWatched,
   saveState
 } from '../src/utils/state.js'
@@ -85,16 +86,84 @@ describe('recordWatched', () => {
   })
 })
 
+describe('recordProgress (resume point)', () => {
+  const progress = {
+    season: 1,
+    episode: 3,
+    positionSecs: 754,
+    durationSecs: 2700,
+    torrent: 'Breaking.Bad.S01E03.720p.WEB-DL',
+    fileName: 'Breaking.Bad.S01E03.720p.WEB-DL.mkv'
+  }
+
+  it('stores the point next to the watched episode', () => {
+    const state = recordProgress(EMPTY_STATE, 'breaking bad', progress)
+    const entry = lastWatchedFor(state, 'breaking bad')
+    assert.equal(entry?.episode, 3)
+    assert.equal(entry?.resume?.positionSecs, 754)
+    assert.equal(entry?.resume?.durationSecs, 2700)
+    assert.equal(entry?.resume?.torrent, progress.torrent)
+    assert.equal(entry?.resume?.fileName, progress.fileName)
+  })
+
+  it('writes nothing for an empty or impossible position', () => {
+    assert.equal(recordProgress(EMPTY_STATE, 'bb', { ...progress, positionSecs: 0 }), EMPTY_STATE)
+    assert.equal(recordProgress(EMPTY_STATE, 'bb', { ...progress, positionSecs: Number.NaN }), EMPTY_STATE)
+    assert.equal(recordProgress(EMPTY_STATE, '  ', progress), EMPTY_STATE)
+  })
+
+  it('keeps the point when the same episode is opened again, drops it for a new one', () => {
+    let state = recordProgress(EMPTY_STATE, 'bb', progress)
+    state = recordWatched(state, 'bb', { season: 1, episode: 3 })
+    assert.equal(lastWatchedFor(state, 'bb')?.resume?.positionSecs, 754)
+    state = recordWatched(state, 'bb', { season: 1, episode: 4 })
+    assert.equal(lastWatchedFor(state, 'bb')?.episode, 4)
+    assert.equal(lastWatchedFor(state, 'bb')?.resume, undefined)
+  })
+
+  it('normalizes a saved point and drops a broken one without losing history', () => {
+    const raw = {
+      watched: {
+        good: {
+          season: 1,
+          episode: 3,
+          at: '2026-12-10T00:00:00.000Z',
+          resume: { positionSecs: 754, durationSecs: 2700, torrent: 't', fileName: 'f.mkv' }
+        },
+        broken: {
+          season: 1,
+          episode: 4,
+          at: '2026-12-10T00:00:00.000Z',
+          resume: { positionSecs: -1, durationSecs: 'x', torrent: 9, fileName: null }
+        }
+      }
+    }
+    const state = normalizeState(raw)
+    assert.equal(state.watched.good?.resume?.positionSecs, 754)
+    assert.equal(state.watched.broken?.episode, 4)
+    assert.equal(state.watched.broken?.resume, undefined)
+  })
+})
+
 describe('disk round-trip', () => {
   it('saves, reloads and leaves no temp file behind', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'torrential-state-'))
     const file = path.join(dir, 'state.json')
-    const state = pushHistory(recordWatched(EMPTY_STATE, 'bb', { season: 1, episode: 2 }), 'breaking bad')
+    let state = pushHistory(recordWatched(EMPTY_STATE, 'bb', { season: 1, episode: 2 }), 'breaking bad')
+    state = recordProgress(state, 'bb', {
+      season: 1,
+      episode: 2,
+      positionSecs: 300,
+      durationSecs: 2400,
+      torrent: 'bb.s01e02',
+      fileName: 'bb.s01e02.mkv'
+    })
     assert.equal(saveState(state, file), true)
 
     const loaded = loadState(file)
     assert.deepEqual(loaded.history, ['breaking bad'])
     assert.equal(loaded.watched.bb?.episode, 2)
+    assert.equal(loaded.watched.bb?.resume?.positionSecs, 300)
     assert.deepEqual(fs.readdirSync(dir), ['state.json'])
   })
 

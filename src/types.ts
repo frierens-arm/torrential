@@ -227,6 +227,13 @@ export interface StreamStats {
    */
   phoneBytesPerSec: number | null
   /**
+   * Where playback is, in seconds, for the saved resume point. Null until the
+   * file duration is known (ffprobe) and a reader has started pulling bytes.
+   */
+  positionSecs: number | null
+  /** Length of the streamed file, once probed; null when ffprobe is missing. */
+  durationSecs: number | null
+  /**
    * Multi-file torrent waiting on the interactive file picker: `files`
    * carries the candidate list; the UI calls engine.selectFile(index).
    */
