@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Socket } from 'node:net'
 import { isLoopbackAddress } from '../utils/lan.js'
 import { browserPlayable } from '../utils/media.js'
+import { parseTvTitle, scopeLabel } from '../utils/tv.js'
 import type { RemuxPlan } from '../utils/remux.js'
 
 export { browserPlayable }
@@ -65,6 +66,38 @@ export interface TurboServerOptions {
   bindHosts?: readonly string[]
   /** Resolve a torrent by infoHash for /webtorrent/<hash>/… URLs. */
   resolveTorrent?: (infoHash: string) => TurboTorrent | null
+}
+
+/**
+ * What the app says comes after the episode the phone is watching.
+ *
+ * `start` is the app's own "play the next episode" action; the server never
+ * resolves torrents itself, it only relays the request from the page. It must
+ * not throw.
+ */
+export interface PhoneNext {
+  /** Short badge for the next episode ("S01E02"), also used in the countdown. */
+  label: string
+  /** Release title, for the "up next" card. */
+  title?: string | null
+  /** Ask the app to start it. */
+  start: () => void
+}
+
+/**
+ * Where the page continues after auto-advance.
+ *
+ * The next episode is a new stream, hence a new token, port and file — the old
+ * page adopts these URLs in place, so the phone keeps the same document (and
+ * the autoplay permission that the first tap gave it) instead of navigating.
+ */
+export interface PhoneHandoff {
+  pageUrl: string
+  /** What the next page should play inline: the file, or its live remux. */
+  playUrl: string | null
+  tickUrl: string | null
+  label: string
+  title: string
 }
 
 export interface TurboSnapshot {
@@ -371,6 +404,16 @@ export class TurboServer {
   private remotePaused = false
   /** Where to start a freshly mirrored phone, in seconds (desktop playhead). */
   private shareStartSecs: number | null = null
+  /**
+   * The app's next-episode hook, read at request time so the label and the
+   * torrent always describe the episode streaming NOW, not the one that was
+   * live when the share started.
+   */
+  private phoneNext: (() => PhoneNext | null) | null = null
+  /** Filled in once the next stream is live; the page polls /next for it. */
+  private phoneHandoff: PhoneHandoff | null = null
+  /** Called once the page reports it took the hand-off (the old stream can stop). */
+  private onHandoffAcked: (() => void) | null = null
   /** Sampled every tick: bytes written to other devices since the last sample. */
   private remoteBytesWindow = 0
   private remoteBytesPerSec: number | null = null
@@ -460,8 +503,64 @@ export class TurboServer {
     this.shareToken = null
     this.shareHost = null
     this.remux = null
+    this.phoneNext = null
+    this.phoneHandoff = null
+    this.onHandoffAcked = null
     this.stopRemux()
     this.resetRemoteTelemetry()
+  }
+
+  /**
+   * Tell the page what follows, and how to ask for it. Null at the end of a
+   * season (or for a movie) — the page then just says the film finished.
+   */
+  setPhoneNext(next: (() => PhoneNext | null) | null): void {
+    this.phoneNext = next
+  }
+
+  /** What follows the current episode, or null at the end of a season. */
+  private currentNext(): PhoneNext | null {
+    if (!this.phoneNext) return null
+    try {
+      return this.phoneNext() ?? null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Point the current page at the next episode's stream. `onAcked` fires when
+   * the phone confirms it switched, which is the moment the old engine can go.
+   */
+  setPhoneHandoff(handoff: PhoneHandoff | null, onAcked?: () => void): void {
+    this.phoneHandoff = handoff
+    if (onAcked) this.onHandoffAcked = onAcked
+  }
+
+  /** Absolute URL of the shared media file (what the phone's <video> reads). */
+  get shareMediaUrl(): string | null {
+    if (!this.shareToken || !this.shareHost || !this.file) return null
+    const ext = extOf(this.file.path || this.file.name)
+    return `http://${this.shareHost}:${this.port}/p/${this.shareToken}/media${ext}`
+  }
+
+  /** Absolute URL of the live remux, or null when no plan is configured. */
+  get shareLiveUrl(): string | null {
+    if (!this.shareToken || !this.shareHost || !this.remux || !this.file) return null
+    return `http://${this.shareHost}:${this.port}/p/${this.shareToken}/live.mp4`
+  }
+
+  /** What the next page can actually play inline (file, else its remux). */
+  get sharePlayUrl(): string | null {
+    if (!this.file) return null
+    if (browserPlayable(this.file.path || this.file.name)) return this.shareMediaUrl
+    return this.shareLiveUrl
+  }
+
+  /** Absolute URL of the token-scoped playback beacon. */
+  get shareTickUrl(): string | null {
+    if (!this.shareToken || !this.shareHost) return null
+    return `http://${this.shareHost}:${this.port}/p/${this.shareToken}/tick`
   }
 
   private resetRemoteTelemetry(): void {
@@ -801,6 +900,10 @@ export class TurboServer {
           this.serveRemux(req, res)
           return
         }
+        if (leaf === 'next') {
+          this.serveNext(req, res)
+          return
+        }
         if (leaf === 'tick') {
           this.recordTick(req, res)
           return
@@ -891,6 +994,9 @@ export class TurboServer {
         mediaPath,
         livePath: this.shareLivePath,
         tickPath: token ? `/p/${token}/tick` : null,
+        nextPath: token ? `/p/${token}/next` : null,
+        nextLabel: this.currentNext()?.label ?? null,
+        nextTitle: this.currentNext()?.title ?? null,
         startAtSecs: this.shareStartSecs
       }),
       'utf8'
@@ -900,6 +1006,74 @@ export class TurboServer {
       'Content-Length': payload.length,
       'Cache-Control': 'no-store',
       'Referrer-Policy': 'no-referrer',
+      'X-Robots-Tag': 'noindex',
+      'Access-Control-Allow-Origin': '*'
+    })
+    res.end(reqless(res) ? undefined : payload)
+  }
+
+  /**
+   * The next-episode endpoint behind the phone page.
+   *
+   * GET  /p/<token>/next          → what follows (`available`, `label`) and,
+   *                                 once it is live, where it lives (`handoff`).
+   * GET  /p/<token>/next?play=1   → ask the app to start it.
+   * GET  /p/<token>/next?ack=1    → the page took the new stream; stop the old one.
+   *
+   * Token-scoped like everything else on the share, so the LAN gate keeps
+   * refusing every other route.
+   */
+  private serveNext(req: IncomingMessage, res: ServerResponse): void {
+    let query = ''
+    try {
+      query = new URL(req.url ?? '/', 'http://local').search.slice(1)
+    } catch {
+      query = ''
+    }
+    const params = new URLSearchParams(query)
+
+    if (params.has('ack')) {
+      const ack = this.onHandoffAcked
+      this.onHandoffAcked = null
+      try {
+        ack?.()
+      } catch {
+        /* the app decides what to do with a failure; the page is unaffected */
+      }
+    }
+
+    const next = this.currentNext()
+    let started = false
+    let error: string | null = null
+    if (params.has('play') && !this.phoneHandoff) {
+      if (next) {
+        started = true
+        try {
+          next.start()
+        } catch (err) {
+          started = false
+          error = err instanceof Error ? err.message : String(err)
+        }
+      } else {
+        error = 'nothing queued after this episode'
+      }
+    }
+
+    const payload = Buffer.from(
+      JSON.stringify({
+        available: next !== null,
+        label: next?.label ?? null,
+        title: next?.title ?? null,
+        started,
+        error,
+        handoff: this.phoneHandoff
+      }),
+      'utf8'
+    )
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': payload.length,
+      'Cache-Control': 'no-store',
       'X-Robots-Tag': 'noindex',
       'Access-Control-Allow-Origin': '*'
     })
@@ -1454,10 +1628,21 @@ export function renderPhonePage(info: {
   livePath?: string | null
   /** Token-scoped beacon the page posts its playback clock to. */
   tickPath?: string | null
+  /** Token-scoped endpoint that offers the next episode. */
+  nextPath?: string | null
+  /** Badge of the episode that follows (null = nothing queued). */
+  nextLabel?: string | null
+  /** Release title of the episode that follows. */
+  nextTitle?: string | null
   /** Where to start playback (mirroring a desktop player mid-film). */
   startAtSecs?: number | null
 }): string {
   const name = escapeHtml(info.fileName)
+  const scope = parseTvTitle(info.fileName).scope
+  const badgeText = scope ? escapeHtml(scopeLabel(scope)) : ''
+  const nextJson = JSON.stringify(info.nextPath ?? '')
+  const nextLabelJson = JSON.stringify(info.nextLabel ?? '')
+  const nextTitleJson = JSON.stringify(info.nextTitle ?? '')
   const size = humanBytes(info.fileSize)
   const mediaJson = JSON.stringify(info.mediaPath)
   const tickJson = JSON.stringify(info.tickPath ?? '')
@@ -1481,8 +1666,11 @@ export function renderPhonePage(info: {
   const inline = playable || livePath !== null
   const videoSrc = inline ? ` src="${playback}"` : ''
   const liveJson = livePath ? 'true' : 'false'
+  // crossorigin: the next episode arrives on a different port (a different
+  // origin), and the glass renderer needs clean frames to draw into its
+  // texture. The server already answers every media route with CORS.
   const videoTag =
-    `<video id="player"${videoSrc}${inline ? ' autoplay' : ''} playsinline webkit-playsinline` +
+    `<video id="player"${videoSrc}${inline ? ' autoplay' : ''} crossorigin="anonymous" playsinline webkit-playsinline` +
     ` preload="auto"${inline ? '' : ' hidden'}></video>`
   return `<!doctype html>
 <html lang="en">
@@ -1514,8 +1702,15 @@ body:not(.handoff){overflow:hidden}
 .lens-defs{position:absolute;width:0;height:0;overflow:hidden;pointer-events:none}
 .stage{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
   background:radial-gradient(130% 92% at 50% -12%,#101a23 0%,#080c11 52%,#04070a 100%)}
-video{width:100%;height:100%;object-fit:contain;background:#000;display:block}
+video{position:relative;z-index:0;width:100%;height:100%;object-fit:contain;
+  background:transparent;display:block}
 video[hidden]{display:none}
+/* Ambient backdrop: the current frame, enlarged and dimmed, painted under the
+   film so the letterbox bars have colour. Without it the two glass bars sit
+   on pure black, where refraction has nothing to bend. */
+.ambient{position:absolute;inset:0;z-index:0;width:100%;height:100%;
+  pointer-events:none;display:none}
+body.liquid .ambient{display:block}
 
 /* ── liquid glass ────────────────────────────────────────────────────────
    Tint on the element, frost + saturation on :before, refraction + sheen on
@@ -1565,8 +1760,48 @@ video[hidden]{display:none}
     -webkit-backdrop-filter:none;backdrop-filter:none}
 }
 @media (prefers-reduced-motion:reduce){
-  .chrome,.toast{transition:none}
+  .chrome,.toast,.next-bar span{transition:none}
 }
+
+/* ── true liquid glass (WebGL) ────────────────────────────────────────────
+   The layers above are the FALLBACK: one SVG displacement filter inside a
+   backdrop-filter, which Chromium honours and WebKit/Firefox drop, and which
+   re-samples the decoded film on the GPU on every frame.
+
+   When WebGL is present the page renders the glass itself. The scene — the
+   film frame, or the stage gradient before playback — is rasterised into a
+   texture once per frame, and every [data-glass] pane samples it through a
+   rounded-box lens shader: refraction that bends hardest at the rim, an RGB
+   split along the edge, Fresnel rim light and a slow specular sweep. The
+   panes keep their HTML text and buttons; only the fill moves to the canvas.
+   Nothing is fetched: the shader lives in this document, so the page stays
+   self-contained and works on a LAN with no internet. */
+.glass-layer{position:absolute;inset:0;z-index:1;width:100%;height:100%;
+  pointer-events:none;display:none}
+body.liquid .glass-layer{display:block}
+body.liquid .pane{background:transparent;border-color:rgba(255,255,255,.15);
+  box-shadow:0 18px 44px rgba(0,0,0,.5),inset 0 0 0 1px rgba(255,255,255,.14)}
+body.liquid .pane::before,body.liquid .pane::after{content:none;display:none}
+.badge{flex:none;font-size:10.5px;font-weight:700;letter-spacing:.08em;padding:5px 8px;
+  border-radius:9px;border:1px solid rgba(255,255,255,.22);
+  background:rgba(255,255,255,.10);color:#d8fce9}
+.badge[hidden]{display:none}
+
+/* ── up next: the Netflix move, without leaving the page ── */
+.next{position:absolute;z-index:4;left:50%;transform:translateX(-50%);
+  bottom:calc(max(14px,env(safe-area-inset-bottom)) + 84px);
+  width:min(420px,calc(100vw - 24px));padding:15px 15px 13px;
+  display:flex;flex-direction:column;gap:9px}
+.next[hidden]{display:none}
+.next-kicker{margin:0;font-size:10.5px;letter-spacing:.11em;text-transform:uppercase;
+  color:var(--dim)}
+.next-kicker b{color:var(--ink);font-variant-numeric:tabular-nums}
+.next-title{margin:0;font-size:14.5px;font-weight:600;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.next-bar{height:3px;border-radius:999px;background:rgba(255,255,255,.14);overflow:hidden}
+.next-bar span{display:block;height:100%;width:0;border-radius:999px;
+  background:linear-gradient(90deg,#8af3bb,var(--mint));transition:width .95s linear}
+.next .actions{margin-top:2px}
 
 /* ── chrome: everything that fades away while the film plays ── */
 /* Slide, don't fade: an ancestor at opacity < 1 becomes a backdrop root, so
@@ -1576,7 +1811,7 @@ video[hidden]{display:none}
 .is-idle #top{transform:translateY(calc(-100% - 80px));pointer-events:none}
 .is-idle #dock{transform:translateY(calc(100% + 80px));pointer-events:none}
 .is-idle .scrim{opacity:0}
-.scrim{inset:0;z-index:1;pointer-events:none;
+.scrim{inset:0;z-index:2;pointer-events:none;
   background:linear-gradient(180deg,rgba(0,0,0,.5) 0%,rgba(0,0,0,0) 22%,rgba(0,0,0,0) 68%,rgba(0,0,0,.58) 100%)}
 
 #top{top:max(12px,env(safe-area-inset-top));left:max(12px,env(safe-area-inset-left));
@@ -1623,10 +1858,10 @@ video[hidden]{display:none}
   text-shadow:0 1px 4px rgba(0,0,0,.8);max-width:min(620px,92vw)}
 .state.warn{color:#ff9f96}
 
-#tap{z-index:2;left:50%;top:50%;transform:translate(-50%,-50%);width:88px;height:88px;
-  border-radius:50%;border:1px solid rgba(255,255,255,.65);padding:0;display:grid;
-  place-items:center;color:#04170f;background:rgba(255,255,255,.86);cursor:pointer;
-  box-shadow:0 14px 36px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.9)}
+#tap{z-index:2;left:50%;top:50%;transform:translate(-50%,-50%);width:92px;height:92px;
+  border-radius:50%;border:1px solid rgba(255,255,255,.55);padding:0;display:grid;
+  place-items:center;color:#fff;background:rgba(255,255,255,.18);cursor:pointer;
+  box-shadow:0 18px 42px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.55)}
 #tap svg{width:30px;height:30px;margin-left:3px;fill:currentColor;stroke:none}
 #tap[hidden]{display:none}
 
@@ -1641,7 +1876,7 @@ video[hidden]{display:none}
 .toast.show{opacity:1;transform:translate(-50%,0) scale(1)}
 .toast[hidden]{display:none}
 
-.sheet{z-index:3;left:50%;bottom:calc(max(14px,env(safe-area-inset-bottom)) + 76px);
+.sheet{position:absolute;z-index:3;left:50%;bottom:calc(max(14px,env(safe-area-inset-bottom)) + 76px);
   transform:translateX(-50%);width:min(440px,calc(100vw - 24px));padding:18px 18px 16px;
   display:flex;flex-direction:column;gap:11px;max-height:78vh;overflow:auto;
   -webkit-overflow-scrolling:touch}
@@ -1677,27 +1912,30 @@ button[hidden]{display:none}
   </filter>
 </svg>
 <main class="stage" id="stage">
+  <canvas class="ambient" id="backdrop" aria-hidden="true"></canvas>
   ${videoTag}
+  <canvas class="glass-layer" id="glass" aria-hidden="true"></canvas>
   <div class="scrim chrome" aria-hidden="true"></div>
   <div class="toast" id="toast" aria-live="off"></div>
 
-  <header class="chrome pane top" id="top">
+  <header class="chrome pane top" id="top" data-glass='{"radius":18,"bevel":22,"refract":0.5,"blur":9,"opacity":0.52,"tint":0.12,"spec":0.14}'>
     <div class="titles">
-      <div class="name">${name}</div>
-      <div class="sub">${size}${ext ? ` · ${ext}` : ''} · from your computer</div>
+      <div class="name" id="name">${name}</div>
+      <div class="sub" id="sub">${size}${ext ? ` · ${ext}` : ''} · from your computer</div>
     </div>
+    <span class="badge" id="badge"${badgeText ? '' : ' hidden'}>${badgeText}</span>
     <button class="icon" id="more" type="button" aria-label="Player options" aria-expanded="${inline ? 'false' : 'true'}">
       <svg class="fill" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="18" cy="12" r="1.7"/></svg>
     </button>
   </header>
 
-  <button class="chrome tap" id="tap" type="button" aria-label="Play">
+  <button class="chrome tap" id="tap" type="button" aria-label="Play" data-glass='{"radius":44,"bevel":34,"refract":0.45,"blur":6,"opacity":0.34,"tint":0.04,"spec":0.4}'>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5.4v13.2L19.6 12z"/></svg>
   </button>
 
   <div class="chrome dock" id="dock">
     <p class="state" id="state">starting — waiting for the first bytes from your computer</p>
-    <div class="pane controls">
+    <div class="pane controls" data-glass='{"radius":22,"bevel":24,"refract":0.58,"blur":10,"opacity":0.6,"tint":0.13,"spec":0.16}'>
       <button class="icon" id="play" type="button" aria-label="Play or pause">
         <svg class="fill i-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.4 5.4c0-.9 1-1.4 1.7-.9l9 6.1c.6.4.6 1.4 0 1.8l-9 6.1c-.7.5-1.7 0-1.7-.9z"/></svg>
         <svg class="fill i-pause" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="5" width="3.4" height="14" rx="1.5"/><rect x="13.6" y="5" width="3.4" height="14" rx="1.5"/></svg>
@@ -1714,7 +1952,17 @@ button[hidden]{display:none}
     </div>
   </div>
 
-  <section class="pane sheet" id="sheet"${inline ? ' hidden' : ''}>
+  <section class="pane next" id="next" hidden aria-live="polite" data-glass='{"radius":22,"bevel":26,"refract":0.6,"blur":12,"opacity":0.64,"tint":0.12,"spec":0.18}'>
+    <p class="next-kicker"><span id="next-label">Up next</span> · starting in <b id="next-count">10</b>s</p>
+    <p class="next-title" id="next-title"></p>
+    <div class="next-bar"><span id="next-bar"></span></div>
+    <div class="actions">
+      <button id="next-go" class="btn primary" type="button">Play now</button>
+      <button id="next-no" class="btn" type="button">Cancel</button>
+    </div>
+  </section>
+
+  <section class="pane sheet" id="sheet"${inline ? ' hidden' : ''} data-glass='{"radius":26,"bevel":30,"refract":0.55,"blur":16,"opacity":0.7,"tint":0.14,"spec":0.16}'>
     <h2>${inline ? 'Playback' : 'Open in a player'}</h2>
     <p class="note" id="note">${opening}</p>
     <div class="actions">
@@ -1733,6 +1981,9 @@ button[hidden]{display:none}
   var TICK = ${tickJson};
   var START = ${startJson};
   var LIVE = ${liveJson};
+  var NEXT = ${nextJson};
+  var NEXT_LABEL = ${nextLabelJson};
+  var NEXT_TITLE = ${nextTitleJson};
   var video = document.getElementById('player');
   var stage = document.getElementById('stage');
   var sheet = document.getElementById('sheet');
@@ -1765,15 +2016,29 @@ button[hidden]{display:none}
   var resumeAt = 0;
   var ua = navigator.userAgent;
 
-  if (/Android/i.test(ua)) {
-    vlc.textContent = 'Open in a player';
-    vlc.href = 'intent://' + location.host + MEDIA +
-      '#Intent;scheme=http;type=video/*;action=android.intent.action.VIEW;end';
-  } else if (/iPad|iPhone|iPod/i.test(ua)) {
-    vlc.href = 'vlc-x-callback://x-callback-url/stream?url=' + encodeURIComponent(raw);
-  } else {
-    vlc.hidden = true;
+  /* Absolute media URL. The next episode can arrive on another port (its own
+     stream server), so MEDIA is not always same-origin after a hand-off. */
+  function absolute(path) {
+    return /^https?:/i.test(path) ? path : location.origin + path;
   }
+
+  function setupLinks() {
+    raw = absolute(MEDIA);
+    if (/Android/i.test(ua)) {
+      vlc.hidden = false;
+      vlc.textContent = 'Open in a player';
+      // Strip the scheme without a regex: the intent URL wants host/path only.
+      var hostPath = raw.split('//')[1] || raw;
+      vlc.href = 'intent://' + hostPath +
+        '#Intent;scheme=http;type=video/*;action=android.intent.action.VIEW;end';
+    } else if (/iPad|iPhone|iPod/i.test(ua)) {
+      vlc.hidden = false;
+      vlc.href = 'vlc-x-callback://x-callback-url/stream?url=' + encodeURIComponent(raw);
+    } else {
+      vlc.hidden = true;
+    }
+  }
+  setupLinks();
 
   function setState(text, warn) {
     if (state.textContent === text) return;
@@ -2096,11 +2361,29 @@ button[hidden]{display:none}
     tick(true);
     wake();
   });
+  /* The credits are not the end of the evening: ask the computer what comes
+     next and offer it, Netflix style — a ten second countdown, then the next
+     episode starts by itself. Nothing is stored on the phone; the queue lives
+     in the app on the computer. */
   video.addEventListener('ended', function () {
     document.body.classList.remove('is-playing');
     tap.hidden = false;
-    setState('finished — tap play to watch again');
+    tick(true);
     wake();
+    if (!NEXT) {
+      setState('finished — tap play to watch again');
+      return;
+    }
+    var finished = 'finished — tap play to watch again';
+    try {
+      fetch(NEXT, { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (j) {
+        if (j && j.handoff) { adopt(j.handoff); return; }
+        if (j && j.available && showNext(j.label, j.title)) return;
+        setState(finished);
+      }).catch(function () { setState(finished); });
+    } catch (err) {
+      setState(finished);
+    }
   });
   document.addEventListener('visibilitychange', function () {
     if (!document.hidden && !video.paused) holdScreen();
@@ -2157,6 +2440,469 @@ button[hidden]{display:none}
       video.play().catch(function () {});
     });
   }
+
+  /* ── up next: the next episode starts by itself ───────────────────────── */
+  var nextCard = document.getElementById('next');
+  var nextLabelEl = document.getElementById('next-label');
+  var nextTitleEl = document.getElementById('next-title');
+  var nextCountEl = document.getElementById('next-count');
+  var nextBarEl = document.getElementById('next-bar');
+  var nextGo = document.getElementById('next-go');
+  var nextNo = document.getElementById('next-no');
+  var AUTO_SECS = 10;
+  var nextLeft = 0;
+  var nextTimer = 0;
+  var handoffTimer = 0;
+  var autoArmed = false;
+  var refreshGlass = function () {};
+
+  function hideNext() {
+    clearInterval(nextTimer);
+    clearTimeout(handoffTimer);
+    autoArmed = false;
+    nextCard.hidden = true;
+  }
+
+  function showNext(label, title) {
+    if (!NEXT) return false;
+    autoArmed = true;
+    nextLeft = AUTO_SECS;
+    nextLabelEl.textContent = label || NEXT_LABEL || 'Next episode';
+    nextTitleEl.textContent = title || NEXT_TITLE || 'starting the next episode…';
+    nextCountEl.textContent = String(AUTO_SECS);
+    nextBarEl.style.width = '0%';
+    nextCard.hidden = false;
+    clearInterval(nextTimer);
+    nextTimer = setInterval(function () {
+      nextLeft -= 1;
+      if (nextLeft <= 0) { clearInterval(nextTimer); goNext(); return; }
+      nextCountEl.textContent = String(nextLeft);
+      nextBarEl.style.width = (((AUTO_SECS - nextLeft) / AUTO_SECS) * 100).toFixed(1) + '%';
+    }, 1000);
+    refreshGlass();
+    wake();
+    return true;
+  }
+
+  function goNext() {
+    if (!NEXT) return;
+    clearInterval(nextTimer);
+    autoArmed = true;
+    nextTitleEl.textContent = 'starting on your computer…';
+    nextBarEl.style.width = '100%';
+    tick(true);
+    try {
+      fetch(NEXT + '?play=1', { cache: 'no-store' }).catch(function () {});
+    } catch (err) {}
+    waitForHandoff(Date.now());
+  }
+
+  /* The next episode is a new stream on a new port, so the app needs a few
+     seconds to find it and share it. Poll until it says where it lives. */
+  function waitForHandoff(startedAt) {
+    if (!autoArmed) return;
+    fetch(NEXT, { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (j) {
+      if (!autoArmed) return;
+      if (j && j.handoff) { adopt(j.handoff); return; }
+      if (Date.now() - startedAt > 90000) {
+        nextTitleEl.textContent = 'did not start — pick the next episode in the app';
+        nextLabelEl.textContent = 'stuck';
+        return;
+      }
+      handoffTimer = setTimeout(function () { waitForHandoff(startedAt); }, 1500);
+    }).catch(function () {
+      if (!autoArmed) return;
+      handoffTimer = setTimeout(function () { waitForHandoff(startedAt); }, 2500);
+    });
+  }
+
+  /* Same document, new media: the tab keeps the activation the first play
+     earned, so the next episode starts without another tap. */
+  function adopt(h) {
+    if (!h) return;
+    hideNext();
+    var url = h.playUrl || null;
+    if (!url) {
+      if (h.pageUrl) location.replace(h.pageUrl);
+      return;
+    }
+    MEDIA = url;
+    LIVE = url.indexOf('/live.mp4') >= 0;
+    if (h.tickUrl) TICK = h.tickUrl;
+    if (h.label) {
+      document.getElementById('badge').textContent = h.label;
+      document.getElementById('badge').hidden = false;
+    }
+    if (h.title) document.getElementById('name').textContent = h.title;
+    document.getElementById('sub').textContent = 'from your computer · next episode';
+    resumeAt = 0;
+    START = 0;
+    gate = true;
+    gateUntil = 0;
+    video.hidden = false;
+    document.body.classList.remove('handoff');
+    setSheet(false);
+    tap.hidden = false;
+    setupLinks();
+    try {
+      video.setAttribute('src', url);
+      video.load();
+    } catch (err) {}
+    video.play().catch(function () { setState('tap play to start the next episode'); });
+    // The cushion gate waits for buffered seconds, and a file that is already
+    // whole never fires another progress event to release it. Start anyway.
+    setTimeout(function () {
+      if (video.paused && !video.ended && video.readyState >= 2) {
+        gate = false;
+        gateUntil = 0;
+        video.play().catch(function () { tap.hidden = false; });
+      }
+    }, 5000);
+    refreshGlass();
+    setState('next episode — waiting for the first bytes');
+    try {
+      fetch(NEXT + '?ack=1', { cache: 'no-store', keepalive: true }).catch(function () {});
+    } catch (err) {}
+  }
+
+  nextGo.addEventListener('click', goNext);
+  nextNo.addEventListener('click', function () {
+    hideNext();
+    setState('next episode cancelled — tap play to watch again');
+    refreshGlass();
+  });
+
+  /* ── true liquid glass ────────────────────────────────────────────────────
+     One WebGL canvas under the chrome. The scene — the film frame, or the
+     stage gradient before playback — is rasterised into a texture once per
+     frame, and every [data-glass] pane samples it through a rounded-box lens:
+     refraction that bends hardest at the rim, an RGB split along the edge,
+     Fresnel rim light and a slow specular sweep. No library and no network,
+     so the page is still one self-contained document on a LAN with no
+     internet. When WebGL is missing, the CSS layers above stay in charge. */
+  var glassCanvas = document.getElementById('glass');
+  var pick = function (obj, key, fallback) {
+    return typeof obj[key] === 'number' ? obj[key] : fallback;
+  };
+
+  function startGlass() {
+    if (!glassCanvas || !window.WebGLRenderingContext) return;
+    try {
+      if (window.matchMedia && window.matchMedia('(prefers-reduced-transparency: reduce)').matches) return;
+    } catch (err) {}
+    var gl = null;
+    try {
+      gl = glassCanvas.getContext('webgl', {
+        alpha: true, premultipliedAlpha: true, antialias: false,
+        depth: false, stencil: false, powerPreference: 'low-power'
+      });
+    } catch (err) { gl = null; }
+    if (!gl) return;
+
+    // A newline without an escape sequence: the shader needs one between
+    // preprocessor directives and the source is generated, not typed.
+    var NL = String.fromCharCode(10);
+    var VS = [
+      'attribute vec2 aPos;',
+      'uniform vec2 uClip;',
+      'uniform vec2 uClipHalf;',
+      'void main(){ gl_Position = vec4(uClip + aPos * uClipHalf, 0.0, 1.0); }'
+    ].join(NL);
+    var FS = [
+      '#ifdef GL_FRAGMENT_PRECISION_HIGH',
+      'precision highp float;',
+      '#else',
+      'precision mediump float;',
+      '#endif',
+      'uniform sampler2D uTex;',
+      'uniform vec2 uRes;',
+      'uniform vec2 uCenter;',
+      'uniform vec2 uHalf;',
+      'uniform float uRadius;',
+      'uniform float uBevel;',
+      'uniform float uRefract;',
+      'uniform float uChroma;',
+      'uniform float uBlur;',
+      'uniform float uOpacity;',
+      'uniform float uTint;',
+      'uniform float uSpec;',
+      'uniform float uFresnel;',
+      'uniform float uEdge;',
+      'uniform float uSat;',
+      'uniform float uBright;',
+      'uniform float uTime;',
+      'uniform vec3 uTintColor;',
+      'float sdRound(vec2 p, vec2 b, float r){',
+      '  vec2 q = abs(p) - b + r;',
+      '  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;',
+      '}',
+      'vec3 grab(vec2 uv){',
+      '  vec2 px = uBlur / uRes;',
+      '  vec3 c = texture2D(uTex, uv).rgb * 0.30;',
+      '  c += texture2D(uTex, uv + vec2(px.x, 0.0)).rgb * 0.15;',
+      '  c += texture2D(uTex, uv - vec2(px.x, 0.0)).rgb * 0.15;',
+      '  c += texture2D(uTex, uv + vec2(0.0, px.y)).rgb * 0.15;',
+      '  c += texture2D(uTex, uv - vec2(0.0, px.y)).rgb * 0.15;',
+      '  c += texture2D(uTex, uv + px).rgb * 0.05;',
+      '  c += texture2D(uTex, uv - px).rgb * 0.05;',
+      '  return c;',
+      '}',
+      'void main(){',
+      '  vec2 pos = gl_FragCoord.xy - uCenter;',
+      '  float d = sdRound(pos, uHalf - 1.0, uRadius);',
+      '  if (d > 1.0) discard;',
+      '  float aa = smoothstep(1.0, -1.0, d);',
+      '  float bevel = clamp(-d / max(uBevel, 1.0), 0.0, 1.0);',
+      '  float curve = 1.0 - bevel;',
+      '  vec2 pn = pos / max(uHalf, vec2(1.0));',
+      '  float len = max(length(pn), 0.0001);',
+      '  vec2 n = pn / len;',
+      '  vec2 uv = gl_FragCoord.xy / uRes;',
+      '  vec2 off = n * (curve * curve * uRefract * 0.18);',
+      '  float ca = uChroma * curve;',
+      '  vec3 col;',
+      '  col.r = grab(clamp(uv + off * (1.0 + ca), vec2(0.001), vec2(0.999))).r;',
+      '  col.g = grab(clamp(uv + off, vec2(0.001), vec2(0.999))).g;',
+      '  col.b = grab(clamp(uv + off * (1.0 - ca), vec2(0.001), vec2(0.999))).b;',
+      '  col = mix(col, uTintColor, clamp(uTint, 0.0, 1.0));',
+      '  float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));',
+      '  col = clamp(mix(vec3(lum), col, 1.0 + uSat) + uBright, 0.0, 1.0);',
+      '  vec2 g = pn * 0.5 + 0.5;',
+      '  float corner = 1.0 - smoothstep(0.0, 1.15, length((g - vec2(0.12, 1.02)) * vec2(1.1, 1.0)));',
+      '  float sheen = corner * corner * uSpec;',
+      '  float band = 1.0 - smoothstep(0.0, 0.55, abs(g.x * 0.9 + g.y * 0.45 - (0.4 + 0.35 * sin(uTime * 0.22))));',
+      '  sheen += band * band * uSpec * 0.16;',
+      '  col += vec3(sheen);',
+      '  float rim = smoothstep(0.82, 1.0, curve) * uFresnel;',
+      '  float stroke = smoothstep(0.9, 0.995, curve) * uEdge;',
+      '  col = mix(col, vec3(1.0), rim * 0.26 + stroke * 0.5);',
+      '  gl_FragColor = vec4(col, aa * uOpacity);',
+      '}'
+    ].join(NL);
+
+    function compile(type, source) {
+      var shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        gl.deleteShader(shader);
+        return null;
+      }
+      return shader;
+    }
+
+    var vs = compile(gl.VERTEX_SHADER, VS);
+    var fs = compile(gl.FRAGMENT_SHADER, FS);
+    if (!vs || !fs) {
+      if (window.console) console.warn('glass: shader compile failed — keeping the CSS glass');
+      return;
+    }
+    var prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      if (window.console) console.warn('glass: program link failed — keeping the CSS glass');
+      return;
+    }
+    gl.useProgram(prog);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+    var buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    var aPos = gl.getAttribLocation(prog, 'aPos');
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+    var names = ['uTex', 'uRes', 'uCenter', 'uHalf', 'uRadius', 'uBevel', 'uRefract',
+      'uChroma', 'uBlur', 'uOpacity', 'uTint', 'uSpec', 'uFresnel', 'uEdge', 'uSat',
+      'uBright', 'uTime', 'uTintColor', 'uClip', 'uClipHalf'];
+    var U = {};
+    for (var i = 0; i < names.length; i++) U[names[i]] = gl.getUniformLocation(prog, names[i]);
+
+    var texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+
+    var scene = document.createElement('canvas');
+    var sctx = scene.getContext('2d');
+    if (!sctx) return;
+    // Second surface for the ambient backdrop (under the film, not sampled).
+    var ambientCanvas = document.getElementById('backdrop');
+    var bctx = ambientCanvas ? ambientCanvas.getContext('2d') : null;
+
+    var scale = Math.min(window.devicePixelRatio || 1, 1.5);
+    var W = 2, H = 2, cssW = 1, cssH = 1;
+    var dirty = true;
+
+    function resize() {
+      cssW = window.innerWidth || 1;
+      cssH = window.innerHeight || 1;
+      W = Math.max(2, Math.round(cssW * scale));
+      H = Math.max(2, Math.round(cssH * scale));
+      glassCanvas.width = W;
+      glassCanvas.height = H;
+      scene.width = W;
+      scene.height = H;
+      if (ambientCanvas) {
+        ambientCanvas.width = W;
+        ambientCanvas.height = H;
+      }
+      dirty = true;
+    }
+
+    function paintScene() {
+      var span = Math.max(W, H);
+      var bg = sctx.createRadialGradient(W * 0.5, -H * 0.12, 0, W * 0.5, -H * 0.12, span * 1.25);
+      bg.addColorStop(0, '#121d27');
+      bg.addColorStop(0.52, '#080c11');
+      bg.addColorStop(1, '#04070a');
+      sctx.fillStyle = bg;
+      sctx.fillRect(0, 0, W, H);
+      var mint = sctx.createRadialGradient(W * 0.16, H * 0.92, 0, W * 0.16, H * 0.92, span * 0.72);
+      mint.addColorStop(0, 'rgba(110,231,168,.15)');
+      mint.addColorStop(1, 'rgba(110,231,168,0)');
+      sctx.fillStyle = mint;
+      sctx.fillRect(0, 0, W, H);
+      var blue = sctx.createRadialGradient(W * 0.92, H * 0.1, 0, W * 0.92, H * 0.1, span * 0.66);
+      blue.addColorStop(0, 'rgba(88,164,255,.13)');
+      blue.addColorStop(1, 'rgba(88,164,255,0)');
+      sctx.fillStyle = blue;
+      sctx.fillRect(0, 0, W, H);
+      var vw = video.videoWidth || 0;
+      var vh = video.videoHeight || 0;
+      if (vw > 0 && vh > 0 && !video.hidden && video.readyState >= 2) {
+        // Ambient pass: the frame, scaled to cover the page and dimmed. A
+        // letterboxed film leaves the two bars over pure black, and glass over
+        // black has nothing to bend — this gives the bars colour to refract.
+        var cover = Math.max(W / vw, H / vh);
+        var cw = vw * cover;
+        var ch = vh * cover;
+        sctx.globalAlpha = 0.38;
+        try { sctx.drawImage(video, (W - cw) / 2, (H - ch) / 2, cw, ch); } catch (err) {}
+        sctx.globalAlpha = 1;
+        sctx.fillStyle = 'rgba(4,6,9,.52)';
+        sctx.fillRect(0, 0, W, H);
+        // What the page shows behind the film. Copied before the sharp frame
+        // is added, so the ambient layer stays soft.
+        if (bctx) {
+          try { bctx.drawImage(scene, 0, 0); } catch (err) {}
+        }
+        // The film itself: contained, uncropped, sharp.
+        var s = Math.min(W / vw, H / vh);
+        var dw = vw * s;
+        var dh = vh * s;
+        try { sctx.drawImage(video, (W - dw) / 2, (H - dh) / 2, dw, dh); } catch (err) {}
+      } else if (bctx) {
+        // Before playback the stage gradient is the whole backdrop.
+        try { bctx.drawImage(scene, 0, 0); } catch (err) {}
+      }
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, scene);
+    }
+
+    function readPanes() {
+      var els = document.querySelectorAll('[data-glass]');
+      var out = [];
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        if (el.hidden) continue;
+        var r = el.getBoundingClientRect();
+        if (r.width < 8 || r.height < 8) continue;
+        if (r.bottom < -4 || r.top > cssH + 4) continue;
+        var cfg = el.__glass;
+        if (!cfg) {
+          cfg = { radius: 22, bevel: 26, refract: 0.58, chroma: 0.16, blur: 10,
+            opacity: 0.58, tint: 0.12, spec: 0.16, fresnel: 0.9, edge: 0.3,
+            sat: 0.12, bright: -0.01 };
+          try {
+            var rawCfg = el.getAttribute('data-glass');
+            if (rawCfg) {
+              var parsed = JSON.parse(rawCfg);
+              for (var k in parsed) {
+                if (typeof parsed[k] === 'number') cfg[k] = parsed[k];
+              }
+            }
+          } catch (err) {}
+          el.__glass = cfg;
+        }
+        out.push({ r: r, cfg: cfg });
+      }
+      return out;
+    }
+
+    var lastKey = '';
+
+    function frame(now) {
+      requestAnimationFrame(frame);
+      var panes = readPanes();
+      var key = '';
+      for (var i = 0; i < panes.length; i++) {
+        var rr = panes[i].r;
+        key += Math.round(rr.left) + ',' + Math.round(rr.top) + ',' +
+          Math.round(rr.width) + ',' + Math.round(rr.height) + ';';
+      }
+      var playing = !video.hidden && !video.paused && !video.ended && video.readyState >= 2;
+      if (!playing && key === lastKey && !dirty) return;
+      lastKey = key;
+      if (playing || dirty) {
+        paintScene();
+        dirty = false;
+      }
+      gl.viewport(0, 0, W, H);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      if (!panes.length) return;
+      gl.useProgram(prog);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.uniform1i(U.uTex, 0);
+      gl.uniform2f(U.uRes, W, H);
+      gl.uniform1f(U.uTime, now / 1000);
+      gl.uniform3f(U.uTintColor, 0.045, 0.075, 0.11);
+      for (var j = 0; j < panes.length; j++) {
+        var pane = panes[j];
+        var r = pane.r;
+        var cfg = pane.cfg;
+        gl.uniform2f(U.uCenter, (r.left + r.width / 2) * scale, H - (r.top + r.height / 2) * scale);
+        gl.uniform2f(U.uHalf, (r.width / 2) * scale, (r.height / 2) * scale);
+        gl.uniform2f(U.uClip, ((r.left + r.width / 2) / cssW) * 2 - 1, 1 - ((r.top + r.height / 2) / cssH) * 2);
+        gl.uniform2f(U.uClipHalf, r.width / cssW, r.height / cssH);
+        gl.uniform1f(U.uRadius, Math.min(pick(cfg, 'radius', 22) * scale, Math.min(r.width, r.height) / 2 * scale));
+        gl.uniform1f(U.uBevel, Math.max(6, Math.min(pick(cfg, 'bevel', 26) * scale, Math.min(r.width, r.height) / 2 * scale)));
+        gl.uniform1f(U.uRefract, pick(cfg, 'refract', 0.58));
+        gl.uniform1f(U.uChroma, pick(cfg, 'chroma', 0.16));
+        gl.uniform1f(U.uBlur, Math.max(0.5, pick(cfg, 'blur', 10) * scale * 0.35));
+        gl.uniform1f(U.uOpacity, pick(cfg, 'opacity', 0.58));
+        gl.uniform1f(U.uTint, pick(cfg, 'tint', 0.12));
+        gl.uniform1f(U.uSpec, pick(cfg, 'spec', 0.16));
+        gl.uniform1f(U.uFresnel, pick(cfg, 'fresnel', 0.9));
+        gl.uniform1f(U.uEdge, pick(cfg, 'edge', 0.3));
+        gl.uniform1f(U.uSat, pick(cfg, 'sat', 0.12));
+        gl.uniform1f(U.uBright, pick(cfg, 'bright', -0.01));
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+    }
+
+    refreshGlass = function () { dirty = true; };
+    resize();
+    window.addEventListener('resize', function () { resize(); });
+    window.addEventListener('orientationchange', function () { setTimeout(resize, 260); });
+    document.body.classList.add('liquid');
+    requestAnimationFrame(frame);
+  }
+
+  try {
+    startGlass();
+  } catch (err) {}
+  video.addEventListener('loadedmetadata', function () { refreshGlass(); });
+  video.addEventListener('playing', function () { refreshGlass(); });
 
   paint();
   setTimeout(function () { if (!video.paused) tap.hidden = true; }, 500);

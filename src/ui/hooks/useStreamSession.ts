@@ -52,6 +52,22 @@ const PHONE_IDLE: PhoneShareState = {
   startAtSecs: null
 }
 
+/** The episode after the one streaming, as the phone page sees it. */
+export interface NextEpisodeTarget {
+  /** Badge shown on the countdown card ("S01E02"). */
+  label: string
+  /** Release title for the card. */
+  title?: string | null
+  /**
+   * Resolve the magnet to start. Async because some indexers only hand it
+   * over from the detail page, exactly like the pre-flight card does.
+   */
+  resolve: () => Promise<string | null>
+  /** null = absolute-numbering bucket (anime-style shows). */
+  season: number | null
+  episode: number
+}
+
 export interface UseStreamSessionOptions {
   config: TorrentialConfig
   host: EngineHost
@@ -72,6 +88,12 @@ export interface UseStreamSessionOptions {
    * screen the stream was launched from.
    */
   onTeardown: () => void
+  /**
+   * What plays after the current episode. Read when the phone's page asks, so
+   * the answer describes the episode streaming now. Absent/null = a movie, a
+   * magnet, or the last episode of the season: no auto-advance.
+   */
+  nextEpisode?: () => NextEpisodeTarget | null
 }
 
 export interface StreamSession {
@@ -128,6 +150,27 @@ export function useStreamSession(opts: UseStreamSessionOptions): StreamSession {
   /** Endpoint of the current stream — where a revoked share resumes locally. */
   const lastUrlRef = useRef<string | null>(null)
 
+  /**
+   * The engine the phone page is about to leave. It stays alive just long
+   * enough to tell that page where the next episode lives, then stops.
+   */
+  const staleEngineRef = useRef<StreamEngine | null>(null)
+  /** True when the phone itself asked for the next episode. */
+  const autoShareRef = useRef(false)
+  /** Label/title of the episode the phone asked for, for the hand-off card. */
+  const pendingLabelRef = useRef<{ label: string; title: string } | null>(null)
+  /** beginStream reads this, so startPhoneShare can call it before it exists. */
+  const beginStreamRef = useRef<
+    (torrentId: string, target?: StreamTarget, startAtSecs?: number | null) => void
+  >(() => {})
+
+  const stopStaleEngine = useCallback((): void => {
+    const stale = staleEngineRef.current
+    staleEngineRef.current = null
+    pendingLabelRef.current = null
+    if (stale) void stale.stop().catch(() => {})
+  }, [])
+
   const statsRef = useRef<StreamStats | null>(null)
   statsRef.current = stats
   const phoneRef = useRef<PhoneShareState>(PHONE_IDLE)
@@ -141,6 +184,9 @@ export function useStreamSession(opts: UseStreamSessionOptions): StreamSession {
   const teardownStream = useCallback(async (): Promise<void> => {
     if (tearingDownRef.current) return
     tearingDownRef.current = true
+    // A hand-off page that never came back must not keep a torrent alive.
+    stopStaleEngine()
+    autoShareRef.current = false
     const child = playerChildRef.current
     playerChildRef.current = null
     const engine = engineRef.current
@@ -155,7 +201,7 @@ export function useStreamSession(opts: UseStreamSessionOptions): StreamSession {
     if (engine) await Promise.race([engine.stop(), delay(3000)])
     tearingDownRef.current = false
     optsRef.current.onTeardown()
-  }, [])
+  }, [stopStaleEngine])
 
   /**
    * Close the desktop player without tearing the engine down.
@@ -285,9 +331,77 @@ export function useStreamSession(opts: UseStreamSessionOptions): StreamSession {
           error: null,
           startAtSecs: result.startAtSecs
         })
+
+        // ── auto-advance ──
+        // The page asks what follows when the credits roll. The answer is read
+        // from the app at that moment, so a chain of episodes keeps working
+        // without the phone doing anything between them.
+        const o = optsRef.current
+        engine.setPhoneNext(
+          o.nextEpisode
+            ? () => {
+                const target = o.nextEpisode?.() ?? null
+                if (!target) return null
+                return {
+                  label: target.label,
+                  title: target.title ?? null,
+                  start: () => {
+                    // Guard: one hand-off at a time, and never mid-teardown.
+                    if (staleEngineRef.current || tearingDownRef.current) return
+                    staleEngineRef.current = engine
+                    pendingLabelRef.current = {
+                      label: target.label,
+                      title: target.title ?? ''
+                    }
+                    autoShareRef.current = true
+                    // The lazy magnet (1337x, nyaa) needs a fetch first. That
+                    // is why the page polls instead of expecting a URL now.
+                    void target
+                      .resolve()
+                      .then(magnet => {
+                        if (!magnet) {
+                          staleEngineRef.current = null
+                          pendingLabelRef.current = null
+                          return
+                        }
+                        beginStreamRef.current(
+                          magnet,
+                          { kind: 'episode', season: target.season, episode: target.episode },
+                          null
+                        )
+                      })
+                      .catch(() => {
+                        staleEngineRef.current = null
+                        pendingLabelRef.current = null
+                      })
+                  }
+                }
+              }
+            : null
+        )
+        // This share was asked for by a page already playing: hand it over.
+        const stale = staleEngineRef.current
+        if (stale && stale !== engine) {
+          const queued = pendingLabelRef.current
+          stale.setPhoneHandoff(
+            {
+              pageUrl: result.url,
+              playUrl: engine.sharePlayUrl,
+              tickUrl: engine.shareTickUrl,
+              label: queued?.label ?? '',
+              title: queued?.title ?? ''
+            },
+            () => stopStaleEngine()
+          )
+          // A phone that never comes back must not leave two torrents running.
+          const timer = setTimeout(() => {
+            if (staleEngineRef.current === stale) stopStaleEngine()
+          }, 120_000)
+          timer.unref?.()
+        }
       })
     },
-    [stopLocalPlayer]
+    [stopLocalPlayer, stopStaleEngine]
   )
 
   const togglePhoneShare = useCallback((): void => {
@@ -296,6 +410,8 @@ export function useStreamSession(opts: UseStreamSessionOptions): StreamSession {
       // Take the phone's clock BEFORE revoking: disableSharing drops the
       // telemetry, and this number is where the desktop picks the film up.
       const resumeAt = statsRef.current?.phonePositionSecs ?? null
+      autoShareRef.current = false
+      stopStaleEngine()
       engineRef.current?.disablePhoneShare()
       setPhone(PHONE_IDLE)
       // The desktop player was closed at hand-off: give playback back to this
@@ -389,9 +505,10 @@ export function useStreamSession(opts: UseStreamSessionOptions): StreamSession {
 
     engine.on('ready', (info: ReadyInfo) => {
       lastUrlRef.current = info.url
-      if (o.phone || phonePendingRef.current) {
-        // --phone, or `l` pressed while the stream was still coming up: the
-        // phone is the player, so nothing launches locally.
+      if (o.phone || phonePendingRef.current || autoShareRef.current) {
+        // --phone, `l` pressed while the stream was still coming up, or the
+        // phone asked for the next episode: the phone is the player, so
+        // nothing launches locally.
         startPhoneShare()
         return
       }
@@ -402,6 +519,10 @@ export function useStreamSession(opts: UseStreamSessionOptions): StreamSession {
       /* stats.phase === 'error' drives the error block in the UI */
     })
   }, [startPhoneShare, launchDesktopPlayer, teardownStream])
+
+  // Late-bound: startPhoneShare owns the auto-advance callback, beginStream
+  // owns the engine. Assigning after both exist keeps the graph acyclic.
+  beginStreamRef.current = beginStream
 
   const selectFile = useCallback((fileIndex: number): void => {
     engineRef.current?.selectFile(fileIndex)

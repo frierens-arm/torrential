@@ -42,7 +42,7 @@ import { DetailScreen } from './screens/DetailScreen.js'
 import { FilePickerScreen } from './screens/FilePickerScreen.js'
 import { StreamScreen } from './screens/StreamScreen.js'
 import { useSearch } from './hooks/useSearch.js'
-import { useStreamSession } from './hooks/useStreamSession.js'
+import { useStreamSession, type NextEpisodeTarget } from './hooks/useStreamSession.js'
 import { usePreferences } from './hooks/usePreferences.js'
 
 type Screen = 'search' | 'results' | 'series' | 'season' | 'episode' | 'detail' | 'files' | 'stream'
@@ -309,6 +309,46 @@ export function App({
     setSessionState(next)
   }, [])
 
+  /**
+   * The episode after the one streaming, for the phone's auto-advance.
+   *
+   * Read when the credits roll, from the live index, so it always describes
+   * the episode playing NOW. Only a real episode stream has a next one:
+   * movies, magnets and season packs return null, and so does the last
+   * episode of a season.
+   */
+  const nextEpisodeTarget = useCallback((): NextEpisodeTarget | null => {
+    const last = lastPlayedRef.current
+    const series = seriesRef.current
+    if (!last || !series || last.seriesKey !== series.key) return null
+    const bucket = last.season === null ? series.unsorted : series.seasons.get(last.season)
+    if (!bucket) return null
+    const episodes = [...bucket.episodes.keys()].sort((a, b) => a - b)
+    const next = episodes.find(episode => episode > last.episode)
+    if (next === undefined) return null
+    const best = torrentsForEpisode(bucket, next)[0]
+    if (!best) return null
+    return {
+      label: last.season === null ? `E${pad2(next)}` : `S${pad2(last.season)}E${pad2(next)}`,
+      title: best.title,
+      season: last.season,
+      episode: next,
+      // Same resolution the pre-flight card does: some indexers link only a
+      // detail page, so the magnet arrives a moment later.
+      resolve: async (): Promise<string | null> => {
+        if (best.magnet) return best.magnet
+        if (best.fetchMagnet) {
+          try {
+            return await best.fetchMagnet()
+          } catch {
+            return null
+          }
+        }
+        return best.infoHash ?? null
+      }
+    }
+  }, [])
+
   const stream = useStreamSession({
     config,
     host,
@@ -317,6 +357,7 @@ export function App({
     phone,
     lanIp,
     keep,
+    nextEpisode: nextEpisodeTarget,
     onBegin: () => setScreen('stream'),
     onStreamed: (_torrentId, target: StreamTarget) => {
       // A fresh stream starts with a clean slate: the point from the previous
@@ -335,6 +376,12 @@ export function App({
       const season = ctx.ref.kind === 'season' ? ctx.ref.season : null
       lastPlayedRef.current = { seriesKey: ctx.seriesKey, season, episode: target.episode }
       progressRef.current = 0
+      // Auto-advance starts the next episode from the phone page: keep the
+      // pre-flight context on the episode that is actually playing, so the
+      // grid and the "next up" logic agree when this one finishes too.
+      if (ctx.episode !== target.episode) {
+        setDetail({ ...ctx, episode: target.episode, index: 0 })
+      }
       setSessionState(prev => recordWatched(prev, ctx.seriesKey, { season, episode: target.episode }))
     },
     onTeardown: () => {

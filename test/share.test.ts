@@ -1,6 +1,7 @@
 import { after, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
+import vm from 'node:vm'
 import {
   REMOTE_LEAD_MS,
   TurboServer,
@@ -202,7 +203,11 @@ describe('renderPhonePage', () => {
     })
     assert.doesNotMatch(html, /<link\b|<img\b|@import|@font-face/)
     assert.doesNotMatch(html, /(?:src|href)=["']https?:/)
-    assert.ok(Buffer.byteLength(html) < 40_000, `page is ${Buffer.byteLength(html)} bytes`)
+    // A budget, not a target: the page ships its own renderer (a WebGL lens
+    // shader and the auto-advance polling), which is still cheaper to send
+    // than one poster image. This only catches accidental bloat — a base64
+    // asset or a framework creeping into a LAN-only document.
+    assert.ok(Buffer.byteLength(html) < 64_000, `page is ${Buffer.byteLength(html)} bytes`)
   })
 
   it('carries the small player details, not just a play button', () => {
@@ -262,6 +267,10 @@ describe('renderPhonePage', () => {
     const script = /<script>([\s\S]*?)<\/script>/.exec(html)?.[1] ?? ''
     assert.equal(count(style, '{'), count(style, '}'), 'unbalanced CSS')
     assert.equal(count(script, '{'), count(script, '}'), 'unbalanced script')
+    // The script is generated inside a template literal, where a stray escape
+    // ("\/" collapsing to "/") can break it. A page whose script does not
+    // parse still loads — it just silently loses every control — so parse it.
+    assert.doesNotThrow(() => new vm.Script(script), 'the page script must parse')
     const ids = [...html.matchAll(/getElementById\('([^']+)'\)/g)].map(m => m[1])
     assert.ok(ids.length > 10)
     for (const id of ids) {
