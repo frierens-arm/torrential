@@ -259,11 +259,11 @@ describe('renderPhonePage', () => {
     })
     assert.doesNotMatch(html, /<link\b|<img\b|@import|@font-face/)
     assert.doesNotMatch(html, /(?:src|href)=["']https?:/)
-    // A budget, not a target: the page carries its rust-glass WebGL shader and
-    // the CSS fallback, which is still cheaper to send than one poster image.
-    // This only catches accidental bloat — a base64 asset or framework in a
-    // LAN-only document.
-    assert.ok(Buffer.byteLength(html) < 64_000, `page is ${Buffer.byteLength(html)} bytes`)
+    // A budget, not a target: the page carries its rust-glass WebGL shader,
+    // the up-next card and the CSS fallback, which is still cheaper to send
+    // than one poster image. This only catches accidental bloat — a base64
+    // asset or framework in a LAN-only document.
+    assert.ok(Buffer.byteLength(html) < 70_000, `page is ${Buffer.byteLength(html)} bytes`)
   })
 
   it('carries the small player details, not just a play button', () => {

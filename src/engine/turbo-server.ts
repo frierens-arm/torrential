@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Socket } from 'node:net'
 import { isLoopbackAddress } from '../utils/lan.js'
 import { browserPlayable } from '../utils/media.js'
+import { parseTvTitle, scopeLabel } from '../utils/tv.js'
 import type { RemuxPlan } from '../utils/remux.js'
 
 export { browserPlayable }
@@ -65,6 +66,38 @@ export interface TurboServerOptions {
   bindHosts?: readonly string[]
   /** Resolve a torrent by infoHash for /webtorrent/<hash>/… URLs. */
   resolveTorrent?: (infoHash: string) => TurboTorrent | null
+}
+
+/**
+ * What the app says comes after the episode the phone is watching.
+ *
+ * `start` is the app's own "play the next episode" action; the server never
+ * resolves torrents itself, it only relays the request from the page. It must
+ * not throw.
+ */
+export interface PhoneNext {
+  /** Short badge for the next episode ("S01E02"), also used in the countdown. */
+  label: string
+  /** Release title, for the "up next" card. */
+  title?: string | null
+  /** Ask the app to start it. */
+  start: () => void
+}
+
+/**
+ * Where the page continues after auto-advance.
+ *
+ * The next episode is a new stream, hence a new token, port and file — the old
+ * page adopts these URLs in place, so the phone keeps the same document (and
+ * the autoplay permission that the first tap gave it) instead of navigating.
+ */
+export interface PhoneHandoff {
+  pageUrl: string
+  /** What the next page should play inline: the file, or its live remux. */
+  playUrl: string | null
+  tickUrl: string | null
+  label: string
+  title: string
 }
 
 export interface TurboSnapshot {
@@ -371,6 +404,16 @@ export class TurboServer {
   private remotePaused = false
   /** Where to start a freshly mirrored phone, in seconds (desktop playhead). */
   private shareStartSecs: number | null = null
+  /**
+   * The app's next-episode hook, read at request time so the label and the
+   * torrent always describe the episode streaming NOW, not the one that was
+   * live when the share started.
+   */
+  private phoneNext: (() => PhoneNext | null) | null = null
+  /** Filled in once the next stream is live; the page polls /next for it. */
+  private phoneHandoff: PhoneHandoff | null = null
+  /** Called once the page reports it took the hand-off (the old stream can stop). */
+  private onHandoffAcked: (() => void) | null = null
   /** Sampled every tick: bytes written to other devices since the last sample. */
   private remoteBytesWindow = 0
   private remoteBytesPerSec: number | null = null
@@ -460,8 +503,64 @@ export class TurboServer {
     this.shareToken = null
     this.shareHost = null
     this.remux = null
+    this.phoneNext = null
+    this.phoneHandoff = null
+    this.onHandoffAcked = null
     this.stopRemux()
     this.resetRemoteTelemetry()
+  }
+
+  /**
+   * Tell the page what follows, and how to ask for it. Null at the end of a
+   * season (or for a movie) — the page then just says the film finished.
+   */
+  setPhoneNext(next: (() => PhoneNext | null) | null): void {
+    this.phoneNext = next
+  }
+
+  /** What follows the current episode, or null at the end of a season. */
+  private currentNext(): PhoneNext | null {
+    if (!this.phoneNext) return null
+    try {
+      return this.phoneNext() ?? null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Point the current page at the next episode's stream. `onAcked` fires when
+   * the phone confirms it switched, which is the moment the old engine can go.
+   */
+  setPhoneHandoff(handoff: PhoneHandoff | null, onAcked?: () => void): void {
+    this.phoneHandoff = handoff
+    if (onAcked) this.onHandoffAcked = onAcked
+  }
+
+  /** Absolute URL of the shared media file (what the phone's <video> reads). */
+  get shareMediaUrl(): string | null {
+    if (!this.shareToken || !this.shareHost || !this.file) return null
+    const ext = extOf(this.file.path || this.file.name)
+    return `http://${this.shareHost}:${this.port}/p/${this.shareToken}/media${ext}`
+  }
+
+  /** Absolute URL of the live remux, or null when no plan is configured. */
+  get shareLiveUrl(): string | null {
+    if (!this.shareToken || !this.shareHost || !this.remux || !this.file) return null
+    return `http://${this.shareHost}:${this.port}/p/${this.shareToken}/live.mp4`
+  }
+
+  /** What the next page can actually play inline (file, else its remux). */
+  get sharePlayUrl(): string | null {
+    if (!this.file) return null
+    if (browserPlayable(this.file.path || this.file.name)) return this.shareMediaUrl
+    return this.shareLiveUrl
+  }
+
+  /** Absolute URL of the token-scoped playback beacon. */
+  get shareTickUrl(): string | null {
+    if (!this.shareToken || !this.shareHost) return null
+    return `http://${this.shareHost}:${this.port}/p/${this.shareToken}/tick`
   }
 
   private resetRemoteTelemetry(): void {
@@ -801,6 +900,10 @@ export class TurboServer {
           this.serveRemux(req, res)
           return
         }
+        if (leaf === 'next') {
+          this.serveNext(req, res)
+          return
+        }
         if (leaf === 'tick') {
           this.recordTick(req, res)
           return
@@ -891,6 +994,9 @@ export class TurboServer {
         mediaPath,
         livePath: this.shareLivePath,
         tickPath: token ? `/p/${token}/tick` : null,
+        nextPath: token ? `/p/${token}/next` : null,
+        nextLabel: this.currentNext()?.label ?? null,
+        nextTitle: this.currentNext()?.title ?? null,
         startAtSecs: this.shareStartSecs
       }),
       'utf8'
@@ -900,6 +1006,74 @@ export class TurboServer {
       'Content-Length': payload.length,
       'Cache-Control': 'no-store',
       'Referrer-Policy': 'no-referrer',
+      'X-Robots-Tag': 'noindex',
+      'Access-Control-Allow-Origin': '*'
+    })
+    res.end(reqless(res) ? undefined : payload)
+  }
+
+  /**
+   * The next-episode endpoint behind the phone page.
+   *
+   * GET  /p/<token>/next          → what follows (`available`, `label`) and,
+   *                                 once it is live, where it lives (`handoff`).
+   * GET  /p/<token>/next?play=1   → ask the app to start it.
+   * GET  /p/<token>/next?ack=1    → the page took the new stream; stop the old one.
+   *
+   * Token-scoped like everything else on the share, so the LAN gate keeps
+   * refusing every other route.
+   */
+  private serveNext(req: IncomingMessage, res: ServerResponse): void {
+    let query = ''
+    try {
+      query = new URL(req.url ?? '/', 'http://local').search.slice(1)
+    } catch {
+      query = ''
+    }
+    const params = new URLSearchParams(query)
+
+    if (params.has('ack')) {
+      const ack = this.onHandoffAcked
+      this.onHandoffAcked = null
+      try {
+        ack?.()
+      } catch {
+        /* the app decides what to do with a failure; the page is unaffected */
+      }
+    }
+
+    const next = this.currentNext()
+    let started = false
+    let error: string | null = null
+    if (params.has('play') && !this.phoneHandoff) {
+      if (next) {
+        started = true
+        try {
+          next.start()
+        } catch (err) {
+          started = false
+          error = err instanceof Error ? err.message : String(err)
+        }
+      } else {
+        error = 'nothing queued after this episode'
+      }
+    }
+
+    const payload = Buffer.from(
+      JSON.stringify({
+        available: next !== null,
+        label: next?.label ?? null,
+        title: next?.title ?? null,
+        started,
+        error,
+        handoff: this.phoneHandoff
+      }),
+      'utf8'
+    )
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': payload.length,
+      'Cache-Control': 'no-store',
       'X-Robots-Tag': 'noindex',
       'Access-Control-Allow-Origin': '*'
     })
@@ -1454,10 +1628,21 @@ export function renderPhonePage(info: {
   livePath?: string | null
   /** Token-scoped beacon the page posts its playback clock to. */
   tickPath?: string | null
+  /** Token-scoped endpoint that offers the next episode. */
+  nextPath?: string | null
+  /** Badge of the episode that follows (null = nothing queued). */
+  nextLabel?: string | null
+  /** Release title of the episode that follows. */
+  nextTitle?: string | null
   /** Where to start playback (mirroring a desktop player mid-film). */
   startAtSecs?: number | null
 }): string {
   const name = escapeHtml(info.fileName)
+  const scope = parseTvTitle(info.fileName).scope
+  const badgeText = scope ? escapeHtml(scopeLabel(scope)) : ''
+  const nextJson = JSON.stringify(info.nextPath ?? '')
+  const nextLabelJson = JSON.stringify(info.nextLabel ?? '')
+  const nextTitleJson = JSON.stringify(info.nextTitle ?? '')
   const size = humanBytes(info.fileSize)
   const mediaJson = JSON.stringify(info.mediaPath)
   const tickJson = JSON.stringify(info.tickPath ?? '')
@@ -1481,6 +1666,9 @@ export function renderPhonePage(info: {
   const inline = playable || livePath !== null
   const videoSrc = inline ? ` src="${playback}"` : ''
   const liveJson = livePath ? 'true' : 'false'
+  // crossorigin: the next episode arrives on a different port (a different
+  // origin), and the glass renderer needs clean frames to draw into its
+  // texture. The server already answers every media route with CORS.
   const videoTag =
     `<video id="player"${videoSrc}${inline ? ' autoplay' : ''} crossorigin="anonymous" playsinline webkit-playsinline` +
     ` preload="auto"${inline ? '' : ' hidden'}></video>`
@@ -1576,18 +1764,20 @@ body.liquid .glass-layer{display:block}
     -webkit-backdrop-filter:none;backdrop-filter:none}
 }
 @media (prefers-reduced-motion:reduce){
-  .chrome,.toast{transition:none}
+  .chrome,.toast,.next-bar span{transition:none}
 }
+
 /* WebGL live: the canvas draws every pane, so the CSS layers step aside. */
 body.liquid [data-glass]{background:transparent;border-color:transparent;box-shadow:none}
 body.liquid #tap{color:var(--ink);background:transparent;border-color:transparent;box-shadow:none}
 body.liquid .pane::before,body.liquid .pane::after{content:none;display:none}
 body.liquid .toast{-webkit-backdrop-filter:none;backdrop-filter:none}
 /* Clearer glass shows more film, so secondary text gets more weight and the
-   content over the sheet, toast and icons gets a shadow to stay readable. */
+   content over the sheet, toast, next card and icons gets a shadow to stay
+   readable. */
 body.liquid{--dim:rgba(244,247,251,.74)}
 body.liquid .icon svg,body.liquid #tap svg{filter:drop-shadow(0 1px 2px rgba(0,0,0,.55))}
-body.liquid .toast,body.liquid .sheet h2,body.liquid .sheet .note,body.liquid .sheet .hint,body.liquid .sheet .btn:not(.primary){text-shadow:0 1px 3px rgba(0,0,0,.6)}
+body.liquid .toast,body.liquid .sheet h2,body.liquid .sheet .note,body.liquid .sheet .hint,body.liquid .sheet .btn:not(.primary),body.liquid .next-kicker,body.liquid .next-title,body.liquid .next .btn:not(.primary){text-shadow:0 1px 3px rgba(0,0,0,.6)}
 /* Adaptive glass: small panes switch to dark ink over a bright backdrop. */
 .is-light{--ink:#0b1116;--dim:rgba(11,17,22,.62);color:#0b1116}
 .is-light .titles,.controls.is-light{text-shadow:0 1px 2px rgba(255,255,255,.28)}
@@ -1597,6 +1787,27 @@ body.liquid .toast,body.liquid .sheet h2,body.liquid .sheet .note,body.liquid .s
 .is-light .progress{background:linear-gradient(90deg,#25a36b,#15803d)}
 #dock.is-light .state{color:rgba(11,17,22,.74);text-shadow:0 1px 2px rgba(255,255,255,.32)}
 body.liquid .is-light .icon svg,body.liquid #tap.is-light svg{filter:none}
+.is-light .badge{background:rgba(0,0,0,.08);border-color:rgba(0,0,0,.14);color:#0b5d3b}
+.badge{flex:none;font-size:10.5px;font-weight:700;letter-spacing:.08em;padding:5px 8px;
+  border-radius:9px;border:1px solid rgba(255,255,255,.22);
+  background:rgba(255,255,255,.10);color:#d8fce9}
+.badge[hidden]{display:none}
+
+/* ── up next: the Netflix move, without leaving the page ── */
+.next{position:absolute;z-index:4;left:50%;transform:translateX(-50%);
+  bottom:calc(max(14px,env(safe-area-inset-bottom)) + 84px);
+  width:min(420px,calc(100vw - 24px));padding:15px 15px 13px;
+  display:flex;flex-direction:column;gap:9px}
+.next[hidden]{display:none}
+.next-kicker{margin:0;font-size:10.5px;letter-spacing:.11em;text-transform:uppercase;
+  color:var(--dim)}
+.next-kicker b{color:var(--ink);font-variant-numeric:tabular-nums}
+.next-title{margin:0;font-size:14.5px;font-weight:600;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.next-bar{height:3px;border-radius:999px;background:rgba(255,255,255,.14);overflow:hidden}
+.next-bar span{display:block;height:100%;width:0;border-radius:999px;
+  background:linear-gradient(90deg,#8af3bb,var(--mint));transition:width .95s linear}
+.next .actions{margin-top:2px}
 
 /* ── chrome: everything that fades away while the film plays ── */
 /* Slide, don't fade: an ancestor at opacity < 1 becomes a backdrop root, so
@@ -1715,9 +1926,10 @@ button[hidden]{display:none}
 
   <header class="chrome pane top" id="top" data-glass="regular" data-corner="capsule">
     <div class="titles">
-      <div class="name">${name}</div>
-      <div class="sub">${size}${ext ? ` · ${ext}` : ''} · from your computer</div>
+      <div class="name" id="name">${name}</div>
+      <div class="sub" id="sub">${size}${ext ? ` · ${ext}` : ''} · from your computer</div>
     </div>
+    <span class="badge" id="badge"${badgeText ? '' : ' hidden'}>${badgeText}</span>
     <button class="icon" id="more" type="button" aria-label="Player options" aria-expanded="${inline ? 'false' : 'true'}">
       <svg class="fill" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="18" cy="12" r="1.7"/></svg>
     </button>
@@ -1746,6 +1958,16 @@ button[hidden]{display:none}
     </div>
   </div>
 
+  <section class="pane next" id="next" hidden aria-live="polite" data-glass="thick" data-radius="22" data-adaptive="false">
+    <p class="next-kicker"><span id="next-label">Up next</span> · starting in <b id="next-count">10</b>s</p>
+    <p class="next-title" id="next-title"></p>
+    <div class="next-bar"><span id="next-bar"></span></div>
+    <div class="actions">
+      <button id="next-go" class="btn primary" type="button">Play now</button>
+      <button id="next-no" class="btn" type="button">Cancel</button>
+    </div>
+  </section>
+
   <section class="pane sheet" id="sheet"${inline ? ' hidden' : ''} data-glass="thick" data-radius="26" data-adaptive="false">
     <h2>${inline ? 'Playback' : 'Open in a player'}</h2>
     <p class="note" id="note">${opening}</p>
@@ -1765,6 +1987,9 @@ button[hidden]{display:none}
   var TICK = ${tickJson};
   var START = ${startJson};
   var LIVE = ${liveJson};
+  var NEXT = ${nextJson};
+  var NEXT_LABEL = ${nextLabelJson};
+  var NEXT_TITLE = ${nextTitleJson};
   var video = document.getElementById('player');
   var stage = document.getElementById('stage');
   var sheet = document.getElementById('sheet');
@@ -1797,15 +2022,29 @@ button[hidden]{display:none}
   var resumeAt = 0;
   var ua = navigator.userAgent;
 
-  if (/Android/i.test(ua)) {
-    vlc.textContent = 'Open in a player';
-    vlc.href = 'intent://' + location.host + MEDIA +
-      '#Intent;scheme=http;type=video/*;action=android.intent.action.VIEW;end';
-  } else if (/iPad|iPhone|iPod/i.test(ua)) {
-    vlc.href = 'vlc-x-callback://x-callback-url/stream?url=' + encodeURIComponent(raw);
-  } else {
-    vlc.hidden = true;
+  /* Absolute media URL. The next episode can arrive on another port (its own
+     stream server), so MEDIA is not always same-origin after a hand-off. */
+  function absolute(path) {
+    return /^https?:/i.test(path) ? path : location.origin + path;
   }
+
+  function setupLinks() {
+    raw = absolute(MEDIA);
+    if (/Android/i.test(ua)) {
+      vlc.hidden = false;
+      vlc.textContent = 'Open in a player';
+      // Strip the scheme without a regex: the intent URL wants host/path only.
+      var hostPath = raw.split('//')[1] || raw;
+      vlc.href = 'intent://' + hostPath +
+        '#Intent;scheme=http;type=video/*;action=android.intent.action.VIEW;end';
+    } else if (/iPad|iPhone|iPod/i.test(ua)) {
+      vlc.hidden = false;
+      vlc.href = 'vlc-x-callback://x-callback-url/stream?url=' + encodeURIComponent(raw);
+    } else {
+      vlc.hidden = true;
+    }
+  }
+  setupLinks();
 
   function setState(text, warn) {
     if (state.textContent === text) return;
@@ -1866,9 +2105,8 @@ button[hidden]{display:none}
     if (!toast) return;
     toast.textContent = text;
     toast.classList.add('show');
-    glassKick(340);
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { toast.classList.remove('show'); glassKick(300); }, 750);
+    toastTimer = setTimeout(function () { toast.classList.remove('show'); }, 750);
   }
 
   function jump(delta) {
@@ -1890,10 +2128,9 @@ button[hidden]{display:none}
   function wake() {
     stage.classList.remove('is-idle');
     clearTimeout(idleTimer);
-    glassKick(460);
     if (!video.paused && !sheetOpen()) {
       idleTimer = setTimeout(function () {
-        if (!video.paused && !sheetOpen() && !dragging) { stage.classList.add('is-idle'); glassKick(460); }
+        if (!video.paused && !sheetOpen() && !dragging) stage.classList.add('is-idle');
       }, 2600);
     }
   }
@@ -1901,12 +2138,10 @@ button[hidden]{display:none}
   function rest() {
     clearTimeout(idleTimer);
     stage.classList.add('is-idle');
-    glassKick(460);
   }
 
   function playVideo() {
     tap.hidden = true;
-    glassKick(420);
     wake();
     video.play().catch(function () {});
   }
@@ -1941,7 +2176,6 @@ button[hidden]{display:none}
   function setSheet(open) {
     sheet.hidden = !open;
     more.setAttribute('aria-expanded', open ? 'true' : 'false');
-    glassKick(420);
     wake();
   }
 
@@ -2066,8 +2300,6 @@ button[hidden]{display:none}
     var target = resumeAt || (START > 0 ? START : 0);
     resumeAt = 0;
     paint();
-    ambientTick();
-    glassKick(420);
     if (!target) return;
     if (!knownDuration() || knownDuration() <= target + 5) return;
     try { video.currentTime = target; } catch (err) {}
@@ -2109,7 +2341,6 @@ button[hidden]{display:none}
     retry.hidden = true;
     document.body.classList.add('is-playing');
     holdScreen();
-    ambientTick();
     paint();
     report();
     tick(true);
@@ -2128,29 +2359,40 @@ button[hidden]{display:none}
     if (!cushionReady() && Date.now() < gateUntil) { cushionState(); return; }
     gate = false;
     tap.hidden = true;
-    glassKick(420);
     video.play().catch(function () {});
   });
   video.addEventListener('pause', function () {
     document.body.classList.remove('is-playing');
-    ambientTick();
     paint();
     tick(true);
     wake();
   });
-  video.addEventListener('seeked', function () {
-    ambientTick();
-    glassKick(320);
-  });
+  /* The credits are not the end of the evening: ask the computer what comes
+     next and offer it, Netflix style — a ten second countdown, then the next
+     episode starts by itself. Nothing is stored on the phone; the queue lives
+     in the app on the computer. */
   video.addEventListener('ended', function () {
     document.body.classList.remove('is-playing');
     tap.hidden = false;
-    setState('finished — tap play to watch again');
+    tick(true);
     wake();
+    if (!NEXT) {
+      setState('finished — tap play to watch again');
+      return;
+    }
+    var finished = 'finished — tap play to watch again';
+    try {
+      fetch(NEXT, { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (j) {
+        if (j && j.handoff) { adopt(j.handoff); return; }
+        if (j && j.available && showNext(j.label, j.title)) return;
+        setState(finished);
+      }).catch(function () { setState(finished); });
+    } catch (err) {
+      setState(finished);
+    }
   });
   document.addEventListener('visibilitychange', function () {
     if (!document.hidden && !video.paused) holdScreen();
-    if (!document.hidden) { ambientTick(); glassKick(420); }
   });
   window.addEventListener('pagehide', function () { tick(true); });
   video.addEventListener('waiting', function () {
@@ -2199,12 +2441,142 @@ button[hidden]{display:none}
       setSheet(false);
       tap.hidden = false;
       tryBtn.hidden = true;
-      glassKick(460);
       if (!video.getAttribute('src')) video.setAttribute('src', MEDIA);
       video.load();
       video.play().catch(function () {});
     });
   }
+
+  /* ── up next: the next episode starts by itself ───────────────────────── */
+  var nextCard = document.getElementById('next');
+  var nextLabelEl = document.getElementById('next-label');
+  var nextTitleEl = document.getElementById('next-title');
+  var nextCountEl = document.getElementById('next-count');
+  var nextBarEl = document.getElementById('next-bar');
+  var nextGo = document.getElementById('next-go');
+  var nextNo = document.getElementById('next-no');
+  var AUTO_SECS = 10;
+  var nextLeft = 0;
+  var nextTimer = 0;
+  var handoffTimer = 0;
+  var autoArmed = false;
+  var refreshGlass = function () { glassKick(420); };
+
+  function hideNext() {
+    clearInterval(nextTimer);
+    clearTimeout(handoffTimer);
+    autoArmed = false;
+    nextCard.hidden = true;
+  }
+
+  function showNext(label, title) {
+    if (!NEXT) return false;
+    autoArmed = true;
+    nextLeft = AUTO_SECS;
+    nextLabelEl.textContent = label || NEXT_LABEL || 'Next episode';
+    nextTitleEl.textContent = title || NEXT_TITLE || 'starting the next episode…';
+    nextCountEl.textContent = String(AUTO_SECS);
+    nextBarEl.style.width = '0%';
+    nextCard.hidden = false;
+    clearInterval(nextTimer);
+    nextTimer = setInterval(function () {
+      nextLeft -= 1;
+      if (nextLeft <= 0) { clearInterval(nextTimer); goNext(); return; }
+      nextCountEl.textContent = String(nextLeft);
+      nextBarEl.style.width = (((AUTO_SECS - nextLeft) / AUTO_SECS) * 100).toFixed(1) + '%';
+    }, 1000);
+    refreshGlass();
+    wake();
+    return true;
+  }
+
+  function goNext() {
+    if (!NEXT) return;
+    clearInterval(nextTimer);
+    autoArmed = true;
+    nextTitleEl.textContent = 'starting on your computer…';
+    nextBarEl.style.width = '100%';
+    tick(true);
+    try {
+      fetch(NEXT + '?play=1', { cache: 'no-store' }).catch(function () {});
+    } catch (err) {}
+    waitForHandoff(Date.now());
+  }
+
+  /* The next episode is a new stream on a new port, so the app needs a few
+     seconds to find it and share it. Poll until it says where it lives. */
+  function waitForHandoff(startedAt) {
+    if (!autoArmed) return;
+    fetch(NEXT, { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (j) {
+      if (!autoArmed) return;
+      if (j && j.handoff) { adopt(j.handoff); return; }
+      if (Date.now() - startedAt > 90000) {
+        nextTitleEl.textContent = 'did not start — pick the next episode in the app';
+        nextLabelEl.textContent = 'stuck';
+        return;
+      }
+      handoffTimer = setTimeout(function () { waitForHandoff(startedAt); }, 1500);
+    }).catch(function () {
+      if (!autoArmed) return;
+      handoffTimer = setTimeout(function () { waitForHandoff(startedAt); }, 2500);
+    });
+  }
+
+  /* Same document, new media: the tab keeps the activation the first play
+     earned, so the next episode starts without another tap. */
+  function adopt(h) {
+    if (!h) return;
+    hideNext();
+    var url = h.playUrl || null;
+    if (!url) {
+      if (h.pageUrl) location.replace(h.pageUrl);
+      return;
+    }
+    MEDIA = url;
+    LIVE = url.indexOf('/live.mp4') >= 0;
+    if (h.tickUrl) TICK = h.tickUrl;
+    if (h.label) {
+      document.getElementById('badge').textContent = h.label;
+      document.getElementById('badge').hidden = false;
+    }
+    if (h.title) document.getElementById('name').textContent = h.title;
+    document.getElementById('sub').textContent = 'from your computer · next episode';
+    resumeAt = 0;
+    START = 0;
+    gate = true;
+    gateUntil = 0;
+    video.hidden = false;
+    document.body.classList.remove('handoff');
+    setSheet(false);
+    tap.hidden = false;
+    setupLinks();
+    try {
+      video.setAttribute('src', url);
+      video.load();
+    } catch (err) {}
+    video.play().catch(function () { setState('tap play to start the next episode'); });
+    // The cushion gate waits for buffered seconds, and a file that is already
+    // whole never fires another progress event to release it. Start anyway.
+    setTimeout(function () {
+      if (video.paused && !video.ended && video.readyState >= 2) {
+        gate = false;
+        gateUntil = 0;
+        video.play().catch(function () { tap.hidden = false; });
+      }
+    }, 5000);
+    refreshGlass();
+    setState('next episode — waiting for the first bytes');
+    try {
+      fetch(NEXT + '?ack=1', { cache: 'no-store', keepalive: true }).catch(function () {});
+    } catch (err) {}
+  }
+
+  nextGo.addEventListener('click', goNext);
+  nextNo.addEventListener('click', function () {
+    hideNext();
+    setState('next episode cancelled — tap play to watch again');
+    refreshGlass();
+  });
 
   /* ── liquid glass: WebGL renderer in the rust-glass idiom ────────────────
      Where WebGL is available, the panes are drawn here instead of by the CSS
@@ -2783,6 +3155,24 @@ button[hidden]{display:none}
   document.addEventListener('fullscreenchange', refitGlass);
   document.addEventListener('webkitfullscreenchange', refitGlass);
   startLiquid();
+
+  /* Player events that move or reveal a pane kick the glass. Class and hidden
+     changes cover auto-hide, the options sheet, the toast and the next card
+     without coupling the glass to every handler. */
+  function kickAll() { if (GL && GL.enabled) { ambientTick(); glassKick(460); } }
+  stage.addEventListener('pointerdown', kickAll, {passive:true});
+  document.addEventListener('keydown', kickAll);
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) kickAll(); });
+  ['loadedmetadata', 'playing', 'pause', 'seeked', 'ended'].forEach(function (name) {
+    video.addEventListener(name, kickAll);
+  });
+  if (window.MutationObserver) {
+    var glassObserver = new MutationObserver(function () { kickAll(); });
+    glassObserver.observe(stage, {attributes:true, attributeFilter:['class']});
+    glassObserver.observe(sheet, {attributes:true, attributeFilter:['hidden']});
+    glassObserver.observe(toast, {attributes:true, attributeFilter:['class']});
+    glassObserver.observe(document.getElementById('next'), {attributes:true, attributeFilter:['hidden']});
+  }
 
   paint();
   setTimeout(function () { if (!video.paused) tap.hidden = true; }, 500);

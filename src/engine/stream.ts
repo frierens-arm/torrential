@@ -16,7 +16,14 @@ import { parseTvTitle, scopeLabel } from '../utils/tv.js'
 import { metaCachePath } from '../utils/cache.js'
 import { log, logError } from '../utils/log.js'
 import { EngineHost } from './host.js'
-import { TurboServer, type TurboFile, type TurboSnapshot, type TurboTorrent } from './turbo-server.js'
+import {
+  TurboServer,
+  type PhoneHandoff,
+  type PhoneNext,
+  type TurboFile,
+  type TurboSnapshot,
+  type TurboTorrent
+} from './turbo-server.js'
 
 /* ------------------------------------------------------------------ *
  * Tiny typed event emitter
@@ -378,6 +385,30 @@ export class StreamEngine {
   disablePhoneShare(): void {
     this.turboServer?.disableSharing()
     log('stream:phone-share-off')
+  }
+
+  /**
+   * Queue the episode after this one for the phone page. A provider, not a
+   * value: the page asks when the credits roll, and by then the app may have
+   * advanced once already. Null means "this is the last one".
+   */
+  setPhoneNext(next: (() => PhoneNext | null) | null): void {
+    this.turboServer?.setPhoneNext(next)
+  }
+
+  /** Point the current page at the next episode's stream (auto-advance). */
+  setPhoneHandoff(handoff: PhoneHandoff | null, onAcked?: () => void): void {
+    this.turboServer?.setPhoneHandoff(handoff, onAcked)
+  }
+
+  /** Absolute URL the phone should play for this stream, or null. */
+  get sharePlayUrl(): string | null {
+    return this.turboServer?.sharePlayUrl ?? null
+  }
+
+  /** Absolute URL of the token-scoped playback beacon, or null. */
+  get shareTickUrl(): string | null {
+    return this.turboServer?.shareTickUrl ?? null
   }
 
   private addWarning(text: string): void {
