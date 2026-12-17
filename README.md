@@ -72,7 +72,12 @@ seeding. No phone app, no copy, no download.
   QR in the terminal. The phone opens a lean web player on the same Wi-Fi and
   playback moves there: the desktop player closes, the engine keeps seeding,
   and nothing is stored on the phone. Containers a browser cannot decode get a
-  one-tap VLC hand-off. LAN-only, behind a per-session token.
+  one-tap VLC hand-off. LAN-only, behind a per-session token. The player panes
+  use real-time liquid glass ported from
+  [rust-glass](https://github.com/MasterKPG/rust-glass) — WebGL refraction,
+  dispersion, adaptive light/dark tint and press glow over an ambient blurred
+  copy of the film — with the CSS/SVG glass kept for browsers without WebGL or
+  reduced transparency.
 - **Clean disk by default** — closing the player wipes the temporary piece
   cache. `-k`/`--keep` rescues the watched file into your videos folder instead.
 - **Works when the network doesn't** — sources run concurrently, a blocked one
@@ -337,6 +342,8 @@ download and share content you have the legal right to.
 - [torlink](https://github.com/baairon/torlink) — the interactive search workflow
 - [webtorrent-cli](https://github.com/webtorrent/webtorrent-cli) — the streaming engine
 - [WebTorrent](https://webtorrent.io) — the protocol doing the heavy lifting
+- [rust-glass](https://github.com/MasterKPG/rust-glass) — the liquid-glass
+  optical model ported to the phone web player (MIT/Apache-2.0)
 - Theme palettes styled after hermes-agent's terminal colors
 
 MIT — see [LICENSE](LICENSE).

@@ -3,6 +3,48 @@
 Notable changes to **torrential**. The CLI flags and `config.json` keys are the
 public surface; anything marked *internal* can change without notice.
 
+## Unreleased
+
+Liquid glass for the phone web player, ported from
+[rust-glass](https://github.com/MasterKPG/rust-glass).
+
+### Added
+- **The phone page now wears real liquid glass.** When WebGL is available, one
+  canvas draws every pane with the rust-glass optical model: continuous
+  squircle corners, a curved bevel that refracts the film behind the glass,
+  spectral dispersion with 8-tap supersampling near the rim, blur, saturation
+  and range compression, rim light, inner glow and shade, a dark edge, tinted
+  drop shadow and press glow. The presets map onto the player: `regular`
+  capsules for the title bar, `clear` for the controls and play button, and
+  `thick` for the options sheet and toast.
+- **Adaptive glass.** The title bar and controls sample the captured backdrop
+  and cross-fade between dark and light glass, switching their text and icons
+  to dark ink over a bright film.
+- **An ambient backdrop** — a blurred, 64px-wide copy of the film fills the
+  letterbox bars and the handoff screen, so the glass always has colour behind
+  it to bend.
+- **The CSS/SVG glass stays as the fallback** when WebGL is unavailable, a
+  context is lost, or the phone asks for `prefers-reduced-transparency`.
+
+### Changed
+- **The glass is clearer and punches harder.** Blur dropped from 4.2 / 0.5 / 11
+  to 1.2 / 0 / 3, the tint lets far more of the film show through, and stronger
+  refraction, chromatic dispersion, inner glow, rim light and dark edge make
+  the pane edges pop without a heavy dark slab over the video.
+
+### Fixed
+- **The inline options sheet was squeezed to a sliver.** `.sheet` is absolutely
+  positioned again, so the sheet overlays the player instead of competing with
+  the video in the flex stage.
+- **Chrome stacked above the glass canvas.** The title bar, dock, play button,
+  sheet and toast now sit above the WebGL layer; the idle slide also repaints
+  the canvas so no pane stays frozen after the controls leave.
+
+### Tests
+- `test/share.test.ts` checks the rust-glass presets and shader markers, parses
+  the inline script with `vm.Script`, and raises the self-contained page budget
+  to 64 KB (currently about 59 KB).
+
 ## 2.4.1 — 2026-12-10
 
 A resume accuracy fix. Nothing new to learn: the point that is saved is now

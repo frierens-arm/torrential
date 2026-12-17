@@ -1482,7 +1482,7 @@ export function renderPhonePage(info: {
   const videoSrc = inline ? ` src="${playback}"` : ''
   const liveJson = livePath ? 'true' : 'false'
   const videoTag =
-    `<video id="player"${videoSrc}${inline ? ' autoplay' : ''} playsinline webkit-playsinline` +
+    `<video id="player"${videoSrc}${inline ? ' autoplay' : ''} crossorigin="anonymous" playsinline webkit-playsinline` +
     ` preload="auto"${inline ? '' : ' hidden'}></video>`
   return `<!doctype html>
 <html lang="en">
@@ -1513,9 +1513,20 @@ body:not(.handoff){overflow:hidden}
 :focus-visible{outline:2px solid rgba(110,231,168,.9);outline-offset:2px}
 .lens-defs{position:absolute;width:0;height:0;overflow:hidden;pointer-events:none}
 .stage{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
-  background:radial-gradient(130% 92% at 50% -12%,#101a23 0%,#080c11 52%,#04070a 100%)}
-video{width:100%;height:100%;object-fit:contain;background:#000;display:block}
+  background:
+    radial-gradient(70% 48% at 12% 18%,rgba(96,165,250,.34),rgba(96,165,250,0) 70%),
+    radial-gradient(60% 44% at 88% 12%,rgba(240,171,252,.26),rgba(240,171,252,0) 72%),
+    radial-gradient(75% 52% at 78% 88%,rgba(34,211,238,.28),rgba(34,211,238,0) 72%),
+    radial-gradient(65% 50% at 15% 85%,rgba(251,146,60,.20),rgba(251,146,60,0) 72%),
+    radial-gradient(130% 92% at 50% -12%,#101a23 0%,#080c11 52%,#04070a 100%)}
+.ambient{position:absolute;inset:0;z-index:0;width:100%;height:100%;pointer-events:none;
+  display:none;opacity:.82}
+body.liquid .ambient{display:block}
+video{position:relative;z-index:1;width:100%;height:100%;object-fit:contain;
+  background:transparent;display:block}
 video[hidden]{display:none}
+.glass-layer{position:absolute;inset:0;z-index:2;width:100%;height:100%;pointer-events:none;display:none}
+body.liquid .glass-layer{display:block}
 
 /* ── liquid glass ────────────────────────────────────────────────────────
    Tint on the element, frost + saturation on :before, refraction + sheen on
@@ -1567,12 +1578,31 @@ video[hidden]{display:none}
 @media (prefers-reduced-motion:reduce){
   .chrome,.toast{transition:none}
 }
+/* WebGL live: the canvas draws every pane, so the CSS layers step aside. */
+body.liquid [data-glass]{background:transparent;border-color:transparent;box-shadow:none}
+body.liquid #tap{color:var(--ink);background:transparent;border-color:transparent;box-shadow:none}
+body.liquid .pane::before,body.liquid .pane::after{content:none;display:none}
+body.liquid .toast{-webkit-backdrop-filter:none;backdrop-filter:none}
+/* Clearer glass shows more film, so secondary text gets more weight and the
+   content over the sheet, toast and icons gets a shadow to stay readable. */
+body.liquid{--dim:rgba(244,247,251,.74)}
+body.liquid .icon svg,body.liquid #tap svg{filter:drop-shadow(0 1px 2px rgba(0,0,0,.55))}
+body.liquid .toast,body.liquid .sheet h2,body.liquid .sheet .note,body.liquid .sheet .hint,body.liquid .sheet .btn:not(.primary){text-shadow:0 1px 3px rgba(0,0,0,.6)}
+/* Adaptive glass: small panes switch to dark ink over a bright backdrop. */
+.is-light{--ink:#0b1116;--dim:rgba(11,17,22,.62);color:#0b1116}
+.is-light .titles,.controls.is-light{text-shadow:0 1px 2px rgba(255,255,255,.28)}
+.is-light .icon:hover{background:rgba(0,0,0,.08)}
+.is-light .rail{background:rgba(0,0,0,.16)}
+.is-light .buf{background:rgba(0,0,0,.24)}
+.is-light .progress{background:linear-gradient(90deg,#25a36b,#15803d)}
+#dock.is-light .state{color:rgba(11,17,22,.74);text-shadow:0 1px 2px rgba(255,255,255,.32)}
+body.liquid .is-light .icon svg,body.liquid #tap.is-light svg{filter:none}
 
 /* ── chrome: everything that fades away while the film plays ── */
 /* Slide, don't fade: an ancestor at opacity < 1 becomes a backdrop root, so
    the frost would drop out mid-fade and flash flat. Moving the whole bar
    keeps the glass intact while it leaves. */
-.chrome{position:absolute;transition:transform .32s var(--ease),opacity .32s var(--ease)}
+.chrome{position:absolute;z-index:20;transition:transform .32s var(--ease),opacity .32s var(--ease),color .22s var(--ease)}
 .is-idle #top{transform:translateY(calc(-100% - 80px));pointer-events:none}
 .is-idle #dock{transform:translateY(calc(100% + 80px));pointer-events:none}
 .is-idle .scrim{opacity:0}
@@ -1580,7 +1610,7 @@ video[hidden]{display:none}
   background:linear-gradient(180deg,rgba(0,0,0,.5) 0%,rgba(0,0,0,0) 22%,rgba(0,0,0,0) 68%,rgba(0,0,0,.58) 100%)}
 
 #top{top:max(12px,env(safe-area-inset-top));left:max(12px,env(safe-area-inset-left));
-  right:max(12px,env(safe-area-inset-right));z-index:2;display:flex;align-items:center;
+  right:max(12px,env(safe-area-inset-right));z-index:20;display:flex;align-items:center;
   gap:10px;padding:10px 8px 10px 14px;border-radius:18px}
 .titles{flex:1;min-width:0}
 .name{font-size:13.5px;font-weight:600;letter-spacing:.01em;white-space:nowrap;
@@ -1588,7 +1618,7 @@ video[hidden]{display:none}
 .sub{margin-top:1px;font-size:11px;color:var(--dim);letter-spacing:.06em;text-transform:uppercase;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
-#dock{z-index:2;left:0;right:0;bottom:max(14px,env(safe-area-inset-bottom));
+#dock{z-index:20;left:0;right:0;bottom:max(14px,env(safe-area-inset-bottom));
   padding:0 max(12px,env(safe-area-inset-left)) 0 max(12px,env(safe-area-inset-right));
   display:flex;flex-direction:column;align-items:center;gap:9px}
 .controls{display:flex;align-items:center;gap:8px;width:min(620px,100%);padding:7px 10px 7px 12px}
@@ -1623,7 +1653,7 @@ video[hidden]{display:none}
   text-shadow:0 1px 4px rgba(0,0,0,.8);max-width:min(620px,92vw)}
 .state.warn{color:#ff9f96}
 
-#tap{z-index:2;left:50%;top:50%;transform:translate(-50%,-50%);width:88px;height:88px;
+#tap{z-index:20;left:50%;top:50%;transform:translate(-50%,-50%);width:88px;height:88px;
   border-radius:50%;border:1px solid rgba(255,255,255,.65);padding:0;display:grid;
   place-items:center;color:#04170f;background:rgba(255,255,255,.86);cursor:pointer;
   box-shadow:0 14px 36px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.9)}
@@ -1631,8 +1661,8 @@ video[hidden]{display:none}
 #tap[hidden]{display:none}
 
 /* Double-tap seek feedback: a small pane that says what just happened. */
-.toast{position:absolute;left:50%;top:38%;z-index:4;transform:translate(-50%,-6px) scale(.96);
-  padding:10px 16px;border-radius:16px;border:1px solid var(--edge);
+.toast{position:absolute;left:50%;top:38%;z-index:30;transform:translate(-50%,-6px) scale(.96);
+  padding:10px 16px;border-radius:18px;border:1px solid var(--edge);
   background:rgba(10,14,19,.62);color:var(--ink);font-size:13px;font-weight:600;
   letter-spacing:.02em;opacity:0;pointer-events:none;
   -webkit-backdrop-filter:blur(10px) saturate(160%);
@@ -1641,8 +1671,8 @@ video[hidden]{display:none}
 .toast.show{opacity:1;transform:translate(-50%,0) scale(1)}
 .toast[hidden]{display:none}
 
-.sheet{z-index:3;left:50%;bottom:calc(max(14px,env(safe-area-inset-bottom)) + 76px);
-  transform:translateX(-50%);width:min(440px,calc(100vw - 24px));padding:18px 18px 16px;
+.sheet{position:absolute;z-index:25;left:50%;bottom:calc(max(14px,env(safe-area-inset-bottom)) + 76px);
+  transform:translateX(-50%);width:min(440px,calc(100vw - 24px));padding:18px 18px 16px;border-radius:26px;
   display:flex;flex-direction:column;gap:11px;max-height:78vh;overflow:auto;
   -webkit-overflow-scrolling:touch}
 .sheet[hidden]{display:none}
@@ -1677,11 +1707,13 @@ button[hidden]{display:none}
   </filter>
 </svg>
 <main class="stage" id="stage">
+  <canvas class="ambient" id="ambient" aria-hidden="true"></canvas>
   ${videoTag}
+  <canvas class="glass-layer" id="glass" aria-hidden="true"></canvas>
   <div class="scrim chrome" aria-hidden="true"></div>
-  <div class="toast" id="toast" aria-live="off"></div>
+  <div class="toast" id="toast" aria-live="off" data-glass="thick" data-radius="18" data-adaptive="false"></div>
 
-  <header class="chrome pane top" id="top">
+  <header class="chrome pane top" id="top" data-glass="regular" data-corner="capsule">
     <div class="titles">
       <div class="name">${name}</div>
       <div class="sub">${size}${ext ? ` · ${ext}` : ''} · from your computer</div>
@@ -1691,13 +1723,13 @@ button[hidden]{display:none}
     </button>
   </header>
 
-  <button class="chrome tap" id="tap" type="button" aria-label="Play">
+  <button class="chrome tap" id="tap" type="button" aria-label="Play" data-glass="clear" data-corner="capsule">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5.4v13.2L19.6 12z"/></svg>
   </button>
 
   <div class="chrome dock" id="dock">
     <p class="state" id="state">starting — waiting for the first bytes from your computer</p>
-    <div class="pane controls">
+    <div class="pane controls" data-glass="clear" data-corner="capsule">
       <button class="icon" id="play" type="button" aria-label="Play or pause">
         <svg class="fill i-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.4 5.4c0-.9 1-1.4 1.7-.9l9 6.1c.6.4.6 1.4 0 1.8l-9 6.1c-.7.5-1.7 0-1.7-.9z"/></svg>
         <svg class="fill i-pause" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="5" width="3.4" height="14" rx="1.5"/><rect x="13.6" y="5" width="3.4" height="14" rx="1.5"/></svg>
@@ -1714,7 +1746,7 @@ button[hidden]{display:none}
     </div>
   </div>
 
-  <section class="pane sheet" id="sheet"${inline ? ' hidden' : ''}>
+  <section class="pane sheet" id="sheet"${inline ? ' hidden' : ''} data-glass="thick" data-radius="26" data-adaptive="false">
     <h2>${inline ? 'Playback' : 'Open in a player'}</h2>
     <p class="note" id="note">${opening}</p>
     <div class="actions">
@@ -1834,8 +1866,9 @@ button[hidden]{display:none}
     if (!toast) return;
     toast.textContent = text;
     toast.classList.add('show');
+    glassKick(340);
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { toast.classList.remove('show'); }, 750);
+    toastTimer = setTimeout(function () { toast.classList.remove('show'); glassKick(300); }, 750);
   }
 
   function jump(delta) {
@@ -1857,9 +1890,10 @@ button[hidden]{display:none}
   function wake() {
     stage.classList.remove('is-idle');
     clearTimeout(idleTimer);
+    glassKick(460);
     if (!video.paused && !sheetOpen()) {
       idleTimer = setTimeout(function () {
-        if (!video.paused && !sheetOpen() && !dragging) stage.classList.add('is-idle');
+        if (!video.paused && !sheetOpen() && !dragging) { stage.classList.add('is-idle'); glassKick(460); }
       }, 2600);
     }
   }
@@ -1867,10 +1901,12 @@ button[hidden]{display:none}
   function rest() {
     clearTimeout(idleTimer);
     stage.classList.add('is-idle');
+    glassKick(460);
   }
 
   function playVideo() {
     tap.hidden = true;
+    glassKick(420);
     wake();
     video.play().catch(function () {});
   }
@@ -1905,6 +1941,7 @@ button[hidden]{display:none}
   function setSheet(open) {
     sheet.hidden = !open;
     more.setAttribute('aria-expanded', open ? 'true' : 'false');
+    glassKick(420);
     wake();
   }
 
@@ -2029,6 +2066,8 @@ button[hidden]{display:none}
     var target = resumeAt || (START > 0 ? START : 0);
     resumeAt = 0;
     paint();
+    ambientTick();
+    glassKick(420);
     if (!target) return;
     if (!knownDuration() || knownDuration() <= target + 5) return;
     try { video.currentTime = target; } catch (err) {}
@@ -2070,6 +2109,7 @@ button[hidden]{display:none}
     retry.hidden = true;
     document.body.classList.add('is-playing');
     holdScreen();
+    ambientTick();
     paint();
     report();
     tick(true);
@@ -2088,13 +2128,19 @@ button[hidden]{display:none}
     if (!cushionReady() && Date.now() < gateUntil) { cushionState(); return; }
     gate = false;
     tap.hidden = true;
+    glassKick(420);
     video.play().catch(function () {});
   });
   video.addEventListener('pause', function () {
     document.body.classList.remove('is-playing');
+    ambientTick();
     paint();
     tick(true);
     wake();
+  });
+  video.addEventListener('seeked', function () {
+    ambientTick();
+    glassKick(320);
   });
   video.addEventListener('ended', function () {
     document.body.classList.remove('is-playing');
@@ -2104,6 +2150,7 @@ button[hidden]{display:none}
   });
   document.addEventListener('visibilitychange', function () {
     if (!document.hidden && !video.paused) holdScreen();
+    if (!document.hidden) { ambientTick(); glassKick(420); }
   });
   window.addEventListener('pagehide', function () { tick(true); });
   video.addEventListener('waiting', function () {
@@ -2152,11 +2199,590 @@ button[hidden]{display:none}
       setSheet(false);
       tap.hidden = false;
       tryBtn.hidden = true;
+      glassKick(460);
       if (!video.getAttribute('src')) video.setAttribute('src', MEDIA);
       video.load();
       video.play().catch(function () {});
     });
   }
+
+  /* ── liquid glass: WebGL renderer in the rust-glass idiom ────────────────
+     Where WebGL is available, the panes are drawn here instead of by the CSS
+     fallback above. The optics follow rust-glass (MIT/Apache-2.0): continuous
+     squircle corners, a curved bevel that bends the backdrop towards the
+     middle with red more than blue, chromatic dispersion and supersampling
+     near the rim, blur, range compression, adaptive light/dark glass, a dark
+     edge, rim light with inner glow and shade, tinted shadow and press light.
+     The canvas runs only while chrome is visible, moving or pressed. */
+  var glassCanvas = document.getElementById('glass');
+  var ambientCanvas = document.getElementById('ambient');
+  var GL = null;
+  var viewW = 0, viewH = 0, viewDpr = 1;
+  var glassRaf = 0, glassUntil = 0, lastGlassTime = 0, ambientTimer = 0;
+  var glassPaneList = [], glassPanesReady = false;
+  var reduceTrans = window.matchMedia ? window.matchMedia('(prefers-reduced-transparency: reduce)') : null;
+  var NL = String.fromCharCode(10);
+  var MAT = {
+    regular: {refraction:24, depth:15, outer_refraction:5, outer_depth:6, pinch:0, pinch_width:20, sideways:0, dispersion:0.16, corner_dispersion:0, blur:1.2, magnify:1, light_range:[0.74,1], dark_range:[0.03,0.78], saturation:1.62, rim:1, rim_width:0.9, rim_base:0.42, dark_edge:0.38, light_spill:0.32, inner_glow:0.24, inner_shadow:0.035, shadow:0.22, shadow_radius:18, shadow_y:7, shadow_tint:0.42}
+  };
+  MAT.clear = Object.assign({}, MAT.regular, {refraction:32, depth:20, outer_refraction:6, outer_depth:6, dispersion:0.28, blur:0, light_range:[0.16,1], dark_range:[0.02,0.95], saturation:1.42, rim:1, inner_glow:0.18, inner_shadow:0.05});
+  MAT.thick = Object.assign({}, MAT.regular, {refraction:38, depth:24, outer_refraction:6, outer_depth:6, dispersion:0.15, blur:3, light_range:[0.74,1], dark_range:[0.04,0.62], saturation:1.72, rim:1, rim_width:0.95, rim_base:0.38, shadow:0.34, shadow_radius:34, shadow_y:14, light_spill:0.36, inner_glow:0.18});
+  var VERT = [
+    'attribute vec2 aPos;',
+    'void main(){gl_Position=vec4(aPos*2.0-1.0,0.0,1.0);}'
+  ].join(NL);
+  var FRAG = [
+    '#ifdef GL_FRAGMENT_PRECISION_HIGH',
+    'precision highp float;',
+    '#else',
+    'precision mediump float;',
+    '#endif',
+    'uniform vec2 uRes;',
+    'uniform sampler2D uTex;',
+    'uniform vec4 uShape;',
+    'uniform vec4 uCorner;',
+    'uniform vec4 uLensA;',
+    'uniform vec4 uLensB;',
+    'uniform vec4 uLensC;',
+    'uniform vec4 uFace;',
+    'uniform vec4 uRim;',
+    'uniform vec4 uIn;',
+    'uniform vec4 uShadow;',
+    'uniform vec4 uGlow;',
+    'float luma(vec3 c){return dot(c,vec3(0.299,0.587,0.114));}',
+    'vec3 vibrance(vec3 c,float s){return max(mix(vec3(luma(c)),c,s),vec3(0.0));}',
+    'float gauss(float x){return exp(-x*x);}',
+    'vec3 sdSquircle(vec2 p,vec2 halfSize,vec2 rIn,float n){',
+    '  vec2 r=max(min(rIn,halfSize),vec2(0.001));',
+    '  vec2 sg=vec2(p.x>=0.0?1.0:-1.0,p.y>=0.0?1.0:-1.0);',
+    '  vec2 q=abs(p)-(halfSize-r);',
+    '  if(q.x>0.0&&q.y>0.0){',
+    '    vec2 u=q/r;',
+    '    float l=pow(pow(u.x,n)+pow(u.y,n),1.0/n);',
+    '    float k=pow(l,1.0-n);',
+    '    vec2 g=vec2(pow(u.x,n-1.0),pow(u.y,n-1.0))*k/r;',
+    '    float gl=max(length(g),1e-5);',
+    '    return vec3((l-1.0)/gl,sg*g/gl);',
+    '  }',
+    '  vec2 e=q-r;',
+    '  if(e.x>e.y)return vec3(e.x,sg.x,0.0);',
+    '  return vec3(e.y,0.0,sg.y);',
+    '}',
+    'float bevel(float t){float u=1.0-clamp(t,0.0,1.0);return 1.0-sqrt(max(1.0-u*u,0.0));}',
+    'float lens(float depth,float side,float w){',
+    '  float wide=clamp(1.0+1.5*w,0.4,3.0);',
+    '  float d=uLensA.z*bevel(depth/max(uLensA.w,0.5))-uLensA.x*mix(1.0,side,uLensB.z)*bevel(depth/max(uLensA.y*wide,0.5));',
+    '  if(uLensB.w>0.0){',
+    '    float h=sin(3.14159265*clamp(depth/max(uLensC.x,1.0),0.0,1.0));',
+    '    d+=uLensB.w*(1.0+0.3*w)*mix(1.0,1.0-side,uLensB.z)*h*h;',
+    '  }',
+    '  return d;',
+    '}',
+    'vec3 sampleBg(vec2 p,float r){',
+    '  vec2 uv=clamp(p,vec2(0.5),uRes-0.5)/uRes;',
+    '  if(r<2.0)return texture2D(uTex,uv).rgb;',
+    '  vec3 sum=vec3(0.0);',
+    '  float wsum=0.0;',
+    '  for(int i=0;i<12;i++){',
+    '    float fi=float(i)+0.5;',
+    '    float rad=sqrt(fi/12.0)*r;',
+    '    float ang=fi*2.39996323;',
+    '    float w=1.0-0.5*fi/12.0;',
+    '    vec2 q=clamp(p+vec2(cos(ang),sin(ang))*rad,vec2(0.5),uRes-0.5)/uRes;',
+    '    sum+=texture2D(uTex,q).rgb*w;',
+    '    wsum+=w;',
+    '  }',
+    '  return sum/wsum;',
+    '}',
+    'void main(){',
+    '  vec2 p=vec2(gl_FragCoord.x,uRes.y-gl_FragCoord.y);',
+    '  vec2 pos=p-uShape.xy;',
+    '  vec3 f=sdSquircle(pos,uShape.zw,uCorner.xy,uCorner.z);',
+    '  float d=f.x;',
+    '  vec2 n=f.yz;',
+    '  float cov=1.0-smoothstep(-0.72,0.72,d);',
+    '  float op=uLensC.w;',
+    '  float halfMin=min(uShape.z,uShape.w);',
+    '  float ppp=uCorner.w;',
+    '  float dark=uFace.w;',
+    '  float shadowA=0.0;',
+    '  vec3 shadowC=vec3(0.0);',
+    '  if(cov<1.0&&uShadow.x>0.001){',
+    '    float ds=sdSquircle(pos-vec2(0.0,uShadow.z),uShape.zw,uCorner.xy,uCorner.z).x;',
+    '    float soft=1.0/(1.0+exp(ds/(uShadow.y*0.38)));',
+    '    float contact=exp(-max(d,0.0)/(1.2*ppp))*min(uRim.z,0.3)*0.30;',
+    '    shadowA=clamp(uShadow.x*soft+contact*op,0.0,1.0);',
+    '    if(uShadow.w>0.0&&shadowA>0.004){',
+    '      vec2 q=mix(p-n*(max(d,0.0)+halfMin*0.95),uShape.xy,0.55);',
+    '      float spreadPx=max(halfMin*1.6,10.0*ppp);',
+    '      vec3 bg=vibrance(sampleBg(q,spreadPx*0.6),2.4);',
+    '      shadowC=min(bg*bg*1.05,vec3(1.0))*uShadow.w;',
+    '    }',
+    '  }',
+    '  vec4 outColor=vec4(shadowC*shadowA,shadowA);',
+    '  if(cov>0.0){',
+    '    float depth=max(-d,0.0);',
+    '    float sd=-d;',
+    '    float facing=-n.y;',
+    '    float nearD=max(facing,0.0);',
+    '    float farD=max(-facing,0.0);',
+    '    float even=mix(1.0,-0.55,smoothstep(0.0,0.5,farD));',
+    '    float dispersion=uLensB.x*even*(1.0-uLensB.y);',
+    '    float cornerD=uLensB.x*2.0*n.x*n.y*uLensB.y;',
+    '    vec2 base=uShape.xy+(p-uShape.xy)/max(uLensC.z,0.05);',
+    '    float side=n.x*n.x*n.x*n.x;',
+    '    float shift=lens(depth,side,0.0);',
+    '    float foot=abs(1.0-lens(depth+0.5,side,0.0)+lens(max(depth-0.5,0.0),side,0.0));',
+    '    float blurR=uLensC.y*mix(0.45,1.0,smoothstep(0.0,max(uLensA.y,1.0),depth));',
+    '    float spread=abs(shift*dispersion)+abs(cornerD)*4.0*step(depth,max(uLensC.x,uLensA.y));',
+    '    vec3 c;',
+    '    if(blurR<3.0&&spread>0.35&&foot>1.3){',
+    '      vec3 sum=vec3(0.0);',
+    '      vec3 wsum=vec3(0.0);',
+    '      float rr=max(blurR<1.2?0.0:blurR,min(foot*0.09,2.0));',
+    '      for(int i=0;i<8;i++){',
+    '        float t=(float(i)+0.5)/8.0;',
+    '        float sub=fract(float(i)*0.61803399+0.25)-0.5;',
+    '        vec3 wght=max(vec3(1.0)-abs(vec3(t)-vec3(0.0,0.5,1.0))*1.9,vec3(0.0));',
+    '        float hue=1.0-2.0*t;',
+    '        float k=lens(max(depth+sub,0.0),side,cornerD*hue)*(1.0+dispersion*hue)-sub;',
+    '        sum+=sampleBg(base+n*k,rr)*wght;',
+    '        wsum+=wght;',
+    '      }',
+    '      c=sum/wsum;',
+    '    } else {',
+    '      float br=max(blurR,min(max(foot-1.0,0.0)*0.4,6.0));',
+    '      if(spread>0.35){',
+    '        c.r=sampleBg(base+n*shift*(1.0+dispersion),br).r;',
+    '        c.g=sampleBg(base+n*shift,br).g;',
+    '        c.b=sampleBg(base+n*shift*(1.0-dispersion),br).b;',
+    '      } else {',
+    '        c=sampleBg(base+n*shift,br);',
+    '      }',
+    '    }',
+    '    if(uRim.w>0.0){',
+    '      float spill=uRim.w*(1.0-0.5*dark)*exp(-depth/max(uLensA.y*0.8,1.0));',
+    '      if(spill>0.008){',
+    '        vec2 q=p+n*(uLensA.y*0.8+6.0*ppp);',
+    '        c=mix(c,vibrance(sampleBg(q,14.0*ppp*0.6),1.5),spill);',
+    '      }',
+    '    }',
+    '    c=vibrance(c,mix(1.0,uFace.z,op));',
+    '    c=vec3(uFace.x)+c*(uFace.y-uFace.x);',
+    '    float body=max(min(halfMin*0.95,34.0*ppp),1.0);',
+    '    float e=1.0-smoothstep(0.0,body,depth);',
+    '    c*=1.0-uIn.y*e*e*nearD*op;',
+    '    c=mix(c,vec3(1.0),uIn.x*e*e*farD*op);',
+    '    float edge=gauss(max(sd-0.18*ppp,0.0)/max(0.40*ppp,0.7));',
+    '    if(edge>0.01&&uRim.z>0.0){',
+    '      vec2 q=mix(p-n*halfMin,uShape.xy,0.8);',
+    '      vec3 bc=vibrance(sampleBg(q,max(halfMin*0.85,6.0*ppp)*0.6),10.0);',
+    '      float k=uRim.z*edge*op*(1.0-0.92*smoothstep(0.1,0.8,farD));',
+    '      c=mix(c,bc*0.5,k);',
+    '    }',
+    '    float bandW=max(min(uLensA.y*0.55,halfMin*0.5),2.0*ppp);',
+    '    float band=1.0-smoothstep(0.0,bandW,depth);',
+    '    vec3 toward=mix(vec3(0.0),vec3(1.0),dark);',
+    '    c=mix(c,toward,band*band*mix(0.05,0.0,dark)*op);',
+    '    float rw=max(uRim.y,0.9);',
+    '    float line=gauss((sd-rw*0.55)/(rw*0.68));',
+    '    float soft=exp(-max(sd,0.0)/(rw*3.2));',
+    '    float profile=0.55*line+0.45*soft*(1.0-0.5*dark);',
+    '    float halo=exp(-depth/max(2.0*ppp,0.8))*min(uIn.x*2.4,0.6)*smoothstep(0.0,0.5,farD);',
+    '    float dir=(1.0-0.9*uRim.z)*pow(nearD,1.6)+pow(farD,1.2);',
+    '    float key=uIn.z+(1.0-uIn.z)*min(dir,1.0);',
+    '    vec3 rimRgb=mix(vec3(1.0),min(vibrance(c,1.4)*1.5+0.15,vec3(1.0)),0.25);',
+    '    float rimA=clamp(uRim.x*(key*profile+dir*halo),0.0,1.0)*op;',
+    '    c=mix(c,rimRgb,rimA);',
+    '    c=mix(c,vec3(1.0),uIn.w*op);',
+    '    if(uGlow.z>0.001){',
+    '      vec2 q=(p-uGlow.xy)/max(uGlow.w,1.0);',
+    '      float gw=uGlow.z*exp(-dot(q,q)*1.6);',
+    '      c=mix(c,vec3(1.0),clamp(gw*mix(0.42,0.30,dark)+gw*profile*0.6,0.0,1.0)*op);',
+    '    }',
+    '    float fade=smoothstep(0.0,0.25,op);',
+    '    float a=cov*fade;',
+    '    outColor=vec4(clamp(c,vec3(0.0),vec3(1.0))*a,a)+outColor*(1.0-a);',
+    '  }',
+    '  gl_FragColor=outColor;',
+    '}'
+  ].join(NL);
+
+  function nowMs() {
+    return window.performance && performance.now ? performance.now() : Date.now();
+  }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function buildProgram(gl) {
+    var vs = gl.createShader(gl.VERTEX_SHADER);
+    gl.shaderSource(vs, VERT);
+    gl.compileShader(vs);
+    if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) { gl.deleteShader(vs); return null; }
+    var fs = gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(fs, FRAG);
+    gl.compileShader(fs);
+    if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) { gl.deleteShader(vs); gl.deleteShader(fs); return null; }
+    var prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { gl.deleteProgram(prog); return null; }
+    return prog;
+  }
+  function ellipseGradient(c, cx, cy, rx, ry, stops) {
+    c.save();
+    c.translate(cx, cy);
+    c.scale(rx, ry);
+    var g = c.createRadialGradient(0, 0, 0, 0, 0, 1);
+    for (var i = 0; i < stops.length; i++) g.addColorStop(stops[i][0], stops[i][1]);
+    c.fillStyle = g;
+    c.fillRect(-4, -4, 8, 8);
+    c.restore();
+  }
+  function initLiquid() {
+    if (GL) return true;
+    if (!glassCanvas || !ambientCanvas) return false;
+    var opts = {alpha:true, premultipliedAlpha:true, antialias:true, depth:false, stencil:false, powerPreference:'high-performance'};
+    var gl = null;
+    try { gl = glassCanvas.getContext('webgl', opts) || glassCanvas.getContext('experimental-webgl', opts); } catch (err) {}
+    if (!gl) return false;
+    var prog = buildProgram(gl);
+    if (!prog) return false;
+    gl.useProgram(prog);
+    var buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0,0,1,0,0,1,1,1]), gl.STATIC_DRAW);
+    var aPos = gl.getAttribLocation(prog, 'aPos');
+    var names = ['uRes','uTex','uShape','uCorner','uLensA','uLensB','uLensC','uFace','uRim','uIn','uShadow','uGlow'];
+    var u = {};
+    for (var i = 0; i < names.length; i++) u[names[i]] = gl.getUniformLocation(prog, names[i]);
+    var tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.CULL_FACE);
+    ambientCanvas.width = 64;
+    ambientCanvas.height = 36;
+    var cap = document.createElement('canvas');
+    var probe = document.createElement('canvas');
+    probe.width = 8;
+    probe.height = 8;
+    GL = {
+      gl:gl, prog:prog, buf:buf, aPos:aPos, u:u, tex:tex,
+      cap:cap, cctx:cap.getContext('2d'),
+      ambCtx:ambientCanvas.getContext('2d'),
+      probe:probe, pctx:probe.getContext('2d', {willReadFrequently:true}),
+      capScale:1, enabled:false, panes:glassPaneList
+    };
+    if (!glassPanesReady) {
+      glassPanesReady = true;
+      var list = document.querySelectorAll('[data-glass]');
+      for (var j = 0; j < list.length; j++) {
+        (function (el) {
+          var p = {el:el, dock:el.classList.contains('controls') ? el.parentElement : null, mat:MAT[el.getAttribute('data-glass')] || MAT.regular, adaptive:el.getAttribute('data-adaptive') !== 'false', known:false, dark:true, value:1, boost:0, sampleMean:0.1, sampleDev:0, sampleAt:0, glow:0, pressed:false, glowX:0, glowY:0, lightClass:false};
+          function moveGlow(ev) { p.glowX = ev.clientX * viewDpr; p.glowY = ev.clientY * viewDpr; }
+          el.addEventListener('pointerdown', function (ev) { p.pressed = true; p.glow = 1; moveGlow(ev); glassKick(520); }, {passive:true});
+          function release() { if (!p.pressed) return; p.pressed = false; glassKick(520); }
+          el.addEventListener('pointerup', release, {passive:true});
+          el.addEventListener('pointercancel', release, {passive:true});
+          el.addEventListener('pointerleave', release, {passive:true});
+          glassPaneList.push(p);
+        })(list[j]);
+      }
+    }
+    glassCanvas.addEventListener('webglcontextlost', function (ev) { ev.preventDefault(); disableLiquid(); });
+    glassCanvas.addEventListener('webglcontextrestored', function () { GL = null; startLiquid(); });
+    if (!ambientTimer) {
+      ambientTimer = setInterval(function () {
+        if (GL && GL.enabled && !video.paused && !video.ended) ambientTick();
+      }, 100);
+    }
+    return true;
+  }
+  function enableLiquid() {
+    if (!GL || GL.enabled) return;
+    if (reduceTrans && reduceTrans.matches) return;
+    GL.enabled = true;
+    document.body.classList.add('liquid');
+    resizeGlass();
+    ambientTick();
+    glassKick(900);
+  }
+  function disableLiquid() {
+    if (GL) GL.enabled = false;
+    document.body.classList.remove('liquid');
+    if (GL) {
+      for (var i = 0; i < GL.panes.length; i++) {
+        GL.panes[i].lightClass = false;
+        GL.panes[i].el.classList.remove('is-light');
+        if (GL.panes[i].dock) GL.panes[i].dock.classList.remove('is-light');
+      }
+    }
+    if (glassRaf) { cancelAnimationFrame(glassRaf); glassRaf = 0; }
+  }
+  function startLiquid() {
+    if (reduceTrans && reduceTrans.matches) return;
+    if (!GL && !initLiquid()) return;
+    enableLiquid();
+  }
+  function resizeGlass() {
+    if (!GL) return;
+    var w = Math.max(1, window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 1);
+    var h = Math.max(1, window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 1);
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (w === viewW && h === viewH && dpr === viewDpr && GL.cap.width > 1) return;
+    viewW = w;
+    viewH = h;
+    viewDpr = dpr;
+    glassCanvas.width = Math.max(1, Math.round(w * dpr));
+    glassCanvas.height = Math.max(1, Math.round(h * dpr));
+    var scale = Math.min(dpr, 1.5);
+    var side = Math.max(w, h) * scale;
+    if (side > 1440) scale *= 1440 / side;
+    GL.capScale = scale;
+    GL.cap.width = Math.max(1, Math.round(w * scale));
+    GL.cap.height = Math.max(1, Math.round(h * scale));
+    ambientCanvas.width = 64;
+    ambientCanvas.height = Math.max(1, Math.round(64 * h / w));
+    GL.ambCtx.imageSmoothingEnabled = true;
+    GL.gl.viewport(0, 0, glassCanvas.width, glassCanvas.height);
+  }
+  function ambientTick() {
+    if (!GL) return;
+    var aw = ambientCanvas.width, ah = ambientCanvas.height;
+    if (!video.videoWidth || video.readyState < 2) {
+      GL.ambCtx.clearRect(0, 0, aw, ah);
+      return;
+    }
+    var va = video.videoWidth / video.videoHeight, ca = aw / ah;
+    var sw, sh, sx, sy;
+    if (va > ca) { sh = video.videoHeight; sw = sh * ca; sx = (video.videoWidth - sw) * 0.5; sy = 0; }
+    else { sw = video.videoWidth; sh = sw / ca; sx = 0; sy = (video.videoHeight - sh) * 0.5; }
+    try { GL.ambCtx.drawImage(video, sx, sy, sw, sh, 0, 0, aw, ah); } catch (err) {}
+  }
+  function paintCapture(now) {
+    var c = GL.cctx;
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.globalAlpha = 1;
+    c.setTransform(GL.capScale, 0, 0, GL.capScale, 0, 0);
+    ellipseGradient(c, viewW * 0.5, -viewH * 0.12, viewW * 1.3, viewH * 0.92, [[0, '#101a23'], [0.52, '#080c11'], [1, '#04070a']]);
+    ellipseGradient(c, viewW * 0.15, viewH * 0.85, viewW * 0.65, viewH * 0.50, [[0, 'rgba(251,146,60,.20)'], [0.72, 'rgba(251,146,60,0)']]);
+    ellipseGradient(c, viewW * 0.78, viewH * 0.88, viewW * 0.75, viewH * 0.52, [[0, 'rgba(34,211,238,.28)'], [0.72, 'rgba(34,211,238,0)']]);
+    ellipseGradient(c, viewW * 0.88, viewH * 0.12, viewW * 0.60, viewH * 0.44, [[0, 'rgba(240,171,252,.26)'], [0.72, 'rgba(240,171,252,0)']]);
+    ellipseGradient(c, viewW * 0.12, viewH * 0.18, viewW * 0.70, viewH * 0.48, [[0, 'rgba(96,165,250,.34)'], [0.70, 'rgba(96,165,250,0)']]);
+    if (video.videoWidth && video.readyState >= 2) {
+      c.globalAlpha = 0.82;
+      c.drawImage(ambientCanvas, 0, 0, viewW, viewH);
+      c.globalAlpha = 1;
+      var scale = Math.min(viewW / video.videoWidth, viewH / video.videoHeight);
+      var dw = video.videoWidth * scale, dh = video.videoHeight * scale;
+      c.drawImage(video, (viewW - dw) * 0.5, (viewH - dh) * 0.5, dw, dh);
+    }
+    // Sample the raw film before the scrim goes on. Adaptive panes must judge
+    // the backdrop behind the glass, not the darkened copy used for refraction.
+    for (var pi = 0; pi < GL.panes.length; pi++) {
+      var pp = GL.panes[pi];
+      if (!pp.adaptive || pp.el.hidden) continue;
+      if (pp.sampleAt && now - pp.sampleAt < 140) continue;
+      var pr = pp.el.getBoundingClientRect();
+      if (pr.width < 2 || pr.height < 2) continue;
+      var st = null;
+      try { st = backdropStats(pr); } catch (err) { st = null; }
+      if (st) { pp.sampleMean = st.mean; pp.sampleDev = st.dev; pp.sampleAt = now; }
+    }
+    if (document.body.classList.contains('handoff')) {
+      ellipseGradient(c, viewW * 0.5, viewH * 0.5, viewW * 0.70, viewH * 0.60, [[0, 'rgba(0,0,0,.55)'], [1, 'rgba(0,0,0,.82)']]);
+    } else {
+      var sg = c.createLinearGradient(0, 0, 0, viewH);
+      sg.addColorStop(0, 'rgba(0,0,0,.5)');
+      sg.addColorStop(0.22, 'rgba(0,0,0,0)');
+      sg.addColorStop(0.68, 'rgba(0,0,0,0)');
+      sg.addColorStop(1, 'rgba(0,0,0,.58)');
+      c.fillStyle = sg;
+      c.fillRect(0, 0, viewW, viewH);
+    }
+    var gl = GL.gl;
+    gl.bindTexture(gl.TEXTURE_2D, GL.tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, GL.cap);
+  }
+  function backdropStats(rect) {
+    var x = Math.max(0, Math.min(viewW, rect.left)), y = Math.max(0, Math.min(viewH, rect.top));
+    var x2 = Math.max(0, Math.min(viewW, rect.right)), y2 = Math.max(0, Math.min(viewH, rect.bottom));
+    if (x2 - x < 1 || y2 - y < 1) return null;
+    var sx = Math.floor(x * GL.capScale), sy = Math.floor(y * GL.capScale);
+    var sw = Math.max(1, Math.min(GL.cap.width - sx, Math.ceil((x2 - x) * GL.capScale)));
+    var sh = Math.max(1, Math.min(GL.cap.height - sy, Math.ceil((y2 - y) * GL.capScale)));
+    if (sx >= GL.cap.width || sy >= GL.cap.height) return null;
+    GL.pctx.clearRect(0, 0, 8, 8);
+    GL.pctx.drawImage(GL.cap, sx, sy, sw, sh, 0, 0, 8, 8);
+    var data = GL.pctx.getImageData(0, 0, 8, 8).data;
+    var m = 0, m2 = 0;
+    for (var i = 0; i < data.length; i += 4) {
+      var l = (0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]) / 255;
+      m += l;
+      m2 += l * l;
+    }
+    m /= 64;
+    return {mean:m, dev:Math.sqrt(Math.max(m2 / 64 - m * m, 0))};
+  }
+  function updateAdapt(dt) {
+    var panes = GL.panes;
+    var blend = 1 - Math.exp(-dt / 0.14);
+    for (var i = 0; i < panes.length; i++) {
+      var p = panes[i];
+      if (!p.adaptive) { p.value = 1; continue; }
+      if (p.el.hidden || !p.sampleAt) continue;
+      var m = p.sampleMean;
+      if (!p.known) {
+        p.known = true;
+        p.dark = m <= 0.55;
+        p.value = p.dark ? 1 : 0;
+      } else if (p.dark && m > 0.55) p.dark = false;
+      else if (!p.dark && m < 0.42) p.dark = true;
+      p.boost = Math.min(1, p.sampleDev * 4);
+      var target = p.dark ? 1 : 0;
+      if (p.value !== target) {
+        p.value += (target - p.value) * blend;
+        if (Math.abs(target - p.value) < 0.002) p.value = target;
+      }
+      var light = p.value < 0.5;
+      if (p.lightClass !== light) {
+        p.lightClass = light;
+        p.el.classList.toggle('is-light', light);
+        if (p.dock) p.dock.classList.toggle('is-light', light);
+      }
+    }
+  }
+  function resolveCorner(el, w, h, s) {
+    var mode = el.getAttribute('data-corner') || '';
+    var halfX = w * 0.5, halfY = h * 0.5;
+    if (mode === 'capsule') {
+      var half = Math.min(w, h) * 0.5;
+      var rx = Math.min(half * 1.16, w * 0.5);
+      var ry = Math.min(half * 1.16, h * 0.5);
+      var a = Math.max(w, h) / Math.max(Math.min(w, h), 0.1);
+      var ck = Math.max(0, Math.min(0.3, a - 1)) / 0.3;
+      return [half + (rx - half) * ck, half + (ry - half) * ck, 2 + 0.18 * ck];
+    }
+    var cssR = parseFloat(el.getAttribute('data-radius') || '') || 22;
+    var r = cssR * s;
+    var want = r * 1.35;
+    var room = Math.max(halfX - r, 0) / Math.max(want - r, 0.01);
+    var k = Math.max(0, Math.min(1, room));
+    var base = Math.min(r, halfX);
+    return [base + (want - base) * k, base + (want - base) * k, 2 + 0.83 * k];
+  }
+  function drawGlass(ts) {
+    if (!GL || !GL.enabled) return;
+    var now = typeof ts === 'number' ? ts : nowMs();
+    var dt = lastGlassTime ? Math.min(0.1, Math.max(0.001, (now - lastGlassTime) / 1000)) : 0.016;
+    lastGlassTime = now;
+    resizeGlass();
+    paintCapture(now);
+    updateAdapt(dt);
+    var gl = GL.gl;
+    gl.viewport(0, 0, glassCanvas.width, glassCanvas.height);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(GL.prog);
+    gl.bindBuffer(gl.ARRAY_BUFFER, GL.buf);
+    gl.enableVertexAttribArray(GL.aPos);
+    gl.vertexAttribPointer(GL.aPos, 2, gl.FLOAT, false, 0, 0);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, GL.tex);
+    gl.uniform1i(GL.u.uTex, 0);
+    gl.uniform2f(GL.u.uRes, glassCanvas.width, glassCanvas.height);
+    var panes = GL.panes;
+    for (var i = 0; i < panes.length; i++) {
+      var p = panes[i], el = p.el;
+      if (el.hidden) continue;
+      if (el.id === 'toast' && !el.classList.contains('show')) continue;
+      var r = el.getBoundingClientRect();
+      if (r.width < 1 || r.height < 1) continue;
+      var m = p.mat;
+      var padCss = m.shadow_radius * 2 + Math.abs(m.shadow_y) + 14;
+      if (r.bottom + padCss < 0 || r.top - padCss > viewH || r.right + padCss < 0 || r.left - padCss > viewW) continue;
+      if (p.pressed) p.glow = 1;
+      else if (p.glow > 0) p.glow = Math.max(0, p.glow - dt * 2.8);
+      var x0 = Math.max(0, r.left - padCss), x1 = Math.min(viewW, r.right + padCss);
+      var y0 = Math.max(0, r.top - padCss), y1 = Math.min(viewH, r.bottom + padCss);
+      if (x1 <= x0 || y1 <= y0) continue;
+      gl.scissor(Math.floor(x0 * viewDpr), Math.floor((viewH - y1) * viewDpr), Math.ceil((x1 - x0) * viewDpr), Math.ceil((y1 - y0) * viewDpr));
+      gl.enable(gl.SCISSOR_TEST);
+      var s = viewDpr;
+      var w = r.width * s, h = r.height * s;
+      var cx = (r.left + r.width * 0.5) * s, cy = (r.top + r.height * 0.5) * s;
+      var corner = resolveCorner(el, w, h, s);
+      var maxDepth = Math.min(r.width, r.height) * 0.5 * 0.98;
+      var k = Math.min(1, maxDepth / Math.max(m.depth, 0.1));
+      var depthPx = m.depth * k * s;
+      var refractPx = m.refraction * Math.max(k, 0.35) * s;
+      var d = p.value;
+      var lo = lerp(m.light_range[0], m.dark_range[0], d);
+      var hi = lerp(m.light_range[1], m.dark_range[1], d);
+      var rim = Math.min(m.rim * lerp(1, 0.72, d), 1);
+      var glowR = Math.max(22, Math.min(70, Math.max(r.width, r.height) * 0.5)) * s;
+      var shadow = Math.min(m.shadow * (1 + p.boost), 0.6);
+      gl.uniform4f(GL.u.uShape, cx, cy, w * 0.5, h * 0.5);
+      gl.uniform4f(GL.u.uCorner, corner[0], corner[1], corner[2], s);
+      gl.uniform4f(GL.u.uLensA, refractPx, depthPx, m.outer_refraction * k * s, m.outer_depth * k * s);
+      gl.uniform4f(GL.u.uLensB, m.sideways, m.corner_dispersion, m.dispersion, m.pinch * k * s);
+      gl.uniform4f(GL.u.uLensC, m.pinch_width * k * s, m.blur * s, m.magnify, 1);
+      gl.uniform4f(GL.u.uFace, lo, hi, m.saturation, d);
+      gl.uniform4f(GL.u.uRim, rim, m.rim_width * Math.max(s, 1), Math.min(m.dark_edge, 0.9), m.light_spill);
+      gl.uniform4f(GL.u.uIn, m.inner_glow * lerp(1, 0.6, d), m.inner_shadow, m.rim_base, 0);
+      gl.uniform4f(GL.u.uShadow, shadow, m.shadow_radius * s, m.shadow_y * s, m.shadow_tint);
+      gl.uniform4f(GL.u.uGlow, p.glowX, p.glowY, Math.max(0, Math.min(1, p.glow)), glowR);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+    gl.disable(gl.SCISSOR_TEST);
+  }
+  function glassNeedsFrame(now) {
+    if (!GL || !GL.enabled) return false;
+    if (now < glassUntil) return true;
+    if (!video.paused && !stage.classList.contains('is-idle')) return true;
+    var panes = GL.panes;
+    for (var i = 0; i < panes.length; i++) if (panes[i].pressed || panes[i].glow > 0.005) return true;
+    return false;
+  }
+  function glassKick(ms) {
+    if (!GL || !GL.enabled) return;
+    var now = nowMs();
+    if (now + ms > glassUntil) glassUntil = now + ms;
+    if (!glassRaf) glassRaf = requestAnimationFrame(glassLoop);
+  }
+  function glassLoop(ts) {
+    glassRaf = 0;
+    if (!GL || !GL.enabled) return;
+    drawGlass(ts);
+    var now = typeof ts === 'number' ? ts : nowMs();
+    if (glassNeedsFrame(now)) glassRaf = requestAnimationFrame(glassLoop);
+  }
+  function onReduceChange() {
+    if (reduceTrans && reduceTrans.matches) disableLiquid();
+    else startLiquid();
+  }
+  if (reduceTrans) {
+    if (reduceTrans.addEventListener) reduceTrans.addEventListener('change', onReduceChange);
+    else if (reduceTrans.addListener) reduceTrans.addListener(onReduceChange);
+  }
+  window.addEventListener('resize', function () { if (GL && GL.enabled) { resizeGlass(); glassKick(320); } });
+  window.addEventListener('orientationchange', function () {
+    setTimeout(function () { if (GL && GL.enabled) { resizeGlass(); glassKick(420); } }, 160);
+  });
+  function refitGlass() { if (GL && GL.enabled) { resizeGlass(); glassKick(360); } }
+  document.addEventListener('fullscreenchange', refitGlass);
+  document.addEventListener('webkitfullscreenchange', refitGlass);
+  startLiquid();
 
   paint();
   setTimeout(function () { if (!video.paused) tap.hidden = true; }, 500);

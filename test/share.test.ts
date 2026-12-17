@@ -1,6 +1,7 @@
 import { after, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
+import vm from 'node:vm'
 import {
   REMOTE_LEAD_MS,
   TurboServer,
@@ -177,6 +178,62 @@ describe('renderPhonePage', () => {
     assert.match(html, /prefers-reduced-transparency/)
   })
 
+  it('draws the panes with rust-glass optics when WebGL is available', () => {
+    const html = renderPhonePage({
+      fileName: 'episode.mp4',
+      fileSize: 1_000,
+      mediaPath: '/p/abcd2345/media.mp4'
+    })
+    // WebGL takes over from the CSS/SVG layers only on the live page.
+    assert.match(html, /id="glass"/)
+    assert.match(html, /getContext\('webgl'/)
+    assert.match(html, /body\.classList\.add\('liquid'\)/)
+    // Material presets carried across from rust-glass: regular bars, clear
+    // controls over video, thick sheets.
+    assert.match(html, /regular: \{refraction:\d+/)
+    assert.match(html, /MAT\.clear = Object\.assign/)
+    assert.match(html, /data-glass="regular"/)
+    assert.match(html, /data-glass="clear"/)
+    assert.match(html, /data-glass="thick"/)
+    // The shader models the material: squircle SDF, bevel lens, dispersion,
+    // adaptive light/dark glass, rim light and press glow.
+    assert.match(html, /sdSquircle/)
+    assert.match(html, /float lens\(float depth/)
+    assert.match(html, /float dispersion=/)
+    assert.match(html, /uGlow/)
+    assert.match(html, /classList\.toggle\('is-light'/)
+    // Every uniform JS looks up is declared in the shader and the vertex
+    // attribute is wired, so a dead port cannot silently fall back to CSS.
+    const script = /<script>([\s\S]*?)<\/script>/.exec(html)?.[1] ?? ''
+    const declared = new Set([...script.matchAll(/uniform\s+\w+\s+(\w+);/g)].map(m => m[1]))
+    const names = /var names = \[([^\]]+)\];/.exec(script)?.[1] ?? ''
+    const wanted = [...names.matchAll(/'([^']+)'/g)].map(m => m[1])
+    assert.ok(wanted.length >= 10)
+    for (const name of wanted) assert.ok(declared.has(name), `uniform ${name} is declared`)
+    assert.match(script, /attribute vec2 aPos;/)
+    assert.match(script, /getAttribLocation\(prog, 'aPos'\)/)
+    // Tuning guards: the glass stays clear (low blur) and transparent (wide
+    // dark range), not drift back to a frosted dark slab.
+    const mat = (name: string) => {
+      const re = name === 'regular'
+        ? /regular: \{([^}]+)\}/
+        : new RegExp(`MAT\\.${name} = Object\\.assign\\(\\{\\}, MAT\\.regular, \\{([^}]+)\\}`)
+      return re.exec(script)?.[1] ?? ''
+    }
+    const limits: [string, number, number][] = [['regular', 1.5, 0.7], ['clear', 0.5, 0.9], ['thick', 3.5, 0.58]]
+    for (const [name, maxBlur, minDarkTop] of limits) {
+      const body = mat(name)
+      const blur = Number(/blur:([\d.]+)/.exec(body)?.[1])
+      const darkRange = /dark_range:\[([\d.]+),([\d.]+)\]/.exec(body)
+      assert.ok(Number.isFinite(blur) && blur <= maxBlur, `${name} blur is low (${blur})`)
+      assert.ok(darkRange && Number(darkRange[2]) >= minDarkTop, `${name} glass lets the film through`)
+    }
+    // No frames are drawn while the chrome is hidden, or when the device asks
+    // for reduced transparency (the CSS glass stays in charge there).
+    assert.match(html, /!video\.paused && !stage\.classList\.contains\('is-idle'\)/)
+    assert.match(html, /prefers-reduced-transparency/)
+  })
+
   it('is a player first: its own chrome, which gets out of the way', () => {
     const html = renderPhonePage({
       fileName: 'episode.mp4',
@@ -202,7 +259,11 @@ describe('renderPhonePage', () => {
     })
     assert.doesNotMatch(html, /<link\b|<img\b|@import|@font-face/)
     assert.doesNotMatch(html, /(?:src|href)=["']https?:/)
-    assert.ok(Buffer.byteLength(html) < 40_000, `page is ${Buffer.byteLength(html)} bytes`)
+    // A budget, not a target: the page carries its rust-glass WebGL shader and
+    // the CSS fallback, which is still cheaper to send than one poster image.
+    // This only catches accidental bloat — a base64 asset or framework in a
+    // LAN-only document.
+    assert.ok(Buffer.byteLength(html) < 64_000, `page is ${Buffer.byteLength(html)} bytes`)
   })
 
   it('carries the small player details, not just a play button', () => {
@@ -262,6 +323,10 @@ describe('renderPhonePage', () => {
     const script = /<script>([\s\S]*?)<\/script>/.exec(html)?.[1] ?? ''
     assert.equal(count(style, '{'), count(style, '}'), 'unbalanced CSS')
     assert.equal(count(script, '{'), count(script, '}'), 'unbalanced script')
+    // The script lives inside a template literal, where a stray escape can
+    // break it. A page whose script does not parse silently loses every
+    // control, so parse it before shipping.
+    assert.doesNotThrow(() => new vm.Script(script), 'the page script must parse')
     const ids = [...html.matchAll(/getElementById\('([^']+)'\)/g)].map(m => m[1])
     assert.ok(ids.length > 10)
     for (const id of ids) {
