@@ -14,6 +14,16 @@
 
 import type { MediaKind } from './utils/classify.js'
 
+/* ── stream-lane contracts (defined in streams/types.ts) ── */
+export type {
+  Lane,
+  StreamHeaders,
+  StreamCandidate,
+  TitleId,
+  StreamResolveInput,
+  StreamSource
+} from './streams/types.js'
+
 export interface QualityInfo {
   resolution?: string
   codec?: string
