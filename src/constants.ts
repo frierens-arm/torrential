@@ -29,7 +29,7 @@ export const MIRRORS: Record<string, string[]> = {
 }
 
 /** All provider ids in display order. */
-export const PROVIDER_IDS = ['piratebay', '1337x', 'nyaa'] as const
+export const PROVIDER_IDS = ['piratebay', '1337x', 'nyaa', 'anime'] as const
 
 /** Valid content-mode ids (config "mode" · --mode · /mode — see SearchMode). */
 export const MODE_IDS = ['auto', 'tv', 'movies'] as const
@@ -94,14 +94,16 @@ export const THEME: ThemeSpec = {
 export const PROVIDER_COLORS: Record<string, string> = {
   piratebay: '#22d3ee',
   '1337x': '#c084fc',
-  nyaa: '#f0abfc'
+  nyaa: '#f0abfc',
+  anime: '#f472b6'
 }
 
 /** Short source tag shown in the results table. */
 export const PROVIDER_SHORT: Record<string, string> = {
   piratebay: 'tpb',
   '1337x': '1337x',
-  nyaa: 'nyaa'
+  nyaa: 'nyaa',
+  anime: 'anime'
 }
 
 /** Loading phrases rotated while the swarm is queried (TV flavored). */
@@ -113,5 +115,6 @@ export const DIVE_PHRASES = [
   'parsing SxxExx tags',
   'grouping episodes into seasons',
   'counting seeders',
+  'asking api.hiyori.tv for episodes',
   'sorting the downpour'
 ] as const

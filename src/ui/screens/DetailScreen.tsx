@@ -3,13 +3,15 @@ import { Box, Text } from 'ink'
 import { useInput } from 'ink'
 import type { SearchResult, StreamTarget } from '../../types.js'
 import { PROVIDER_SHORT, THEME } from '../../constants.js'
-import { formatBytes, qualityBadge, seedColor } from '../../utils/format.js'
+import { formatBytes, oneLine, qualityBadge, seedColor } from '../../utils/format.js'
 import { formatClock } from '../../utils/phone.js'
 import type { ResumeOffer } from '../../utils/resume.js'
+import { Breadcrumb, ErrorLine } from '../components/Chrome.js'
 import { Spinner } from '../components/Spinner.js'
 import { useTerminalSize } from '../hooks/useTerminal.js'
 
 export interface DetailScreenProps {
+  crumbs: string[]
   /** Candidate torrents for the chosen episode / pack, best first. */
   torrents: SearchResult[]
   /** Active candidate (index into torrents). */
@@ -44,6 +46,7 @@ export interface DetailScreenProps {
  * candidate the swarm offered for this episode.
  */
 export function DetailScreen({
+  crumbs,
   torrents,
   index,
   onIndex,
@@ -128,6 +131,7 @@ export function DetailScreen({
   if (!result) {
     return (
       <Box flexDirection="column" paddingTop={2} paddingLeft={2} width={width}>
+        <Breadcrumb parts={crumbs} />
         <Text color={THEME.yellow}>no torrents for this pick — go back (b) and try another</Text>
       </Box>
     )
@@ -144,9 +148,11 @@ export function DetailScreen({
   const labelColor = THEME.subtle
 
   return (
-    <Box flexDirection="column" paddingTop={2} paddingLeft={2} width={width}>
+    <Box flexDirection="column" paddingTop={1} paddingLeft={2} width={width}>
+      <Breadcrumb parts={crumbs} />
       <Box
         flexDirection="column"
+        marginTop={1}
         borderStyle="round"
         borderColor={THEME.border}
         paddingX={2}
@@ -251,7 +257,7 @@ export function DetailScreen({
             </>
           )}
           {status === 'ok' && <Text color={THEME.green}>✓ resolved — ready to stream</Text>}
-          {status === 'error' && <Text color={THEME.red}>✗ {error}</Text>}
+          {status === 'error' && <ErrorLine text={error} />}
         </Box>
 
         {note && (
@@ -300,8 +306,7 @@ export function DetailScreen({
               <Text color={THEME.violet}>n/p</Text> next/prev torrent ·{' '}
             </>
           ) : null}
-          <Text color={THEME.violet}>b</Text> back · <Text color={THEME.violet}>q</Text> quit to
-          episodes · <Text color={THEME.violet}>ctrl+c</Text> quit
+          <Text color={THEME.violet}>b/q</Text> back · <Text color={THEME.violet}>ctrl+c</Text> quit
         </Text>
       </Box>
     </Box>

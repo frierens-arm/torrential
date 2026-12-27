@@ -3,7 +3,9 @@ import { Box, Text } from 'ink'
 import { useInput } from 'ink'
 import type { StreamStats } from '../../types.js'
 import { THEME } from '../../constants.js'
-import { formatBytes, formatEta, formatSpeed, truncateStart } from '../../utils/format.js'
+import { formatBytes, formatEta, formatSpeed, oneLine, truncateStart } from '../../utils/format.js'
+import { pad2 } from '../../utils/tv.js'
+import { Breadcrumb } from '../components/Chrome.js'
 import { qrWidth, renderQr } from '../../utils/qr.js'
 import { browserPlayable, containerLabel } from '../../utils/media.js'
 import { findFfmpeg } from '../../utils/remux.js'
@@ -20,6 +22,7 @@ export interface PlayerInfo {
 }
 
 export interface StreamScreenProps {
+  crumbs?: string[]
   stats: StreamStats | null
   player: PlayerInfo | null
   /** Phone hand-off state: QR URL, errors, live flag. */
@@ -53,6 +56,7 @@ const PHASE_COPY: Record<StreamStats['phase'], string> = {
  * peers, cache ratio, and the local URL the player is attached to.
  */
 export function StreamScreen({
+  crumbs,
   stats,
   player,
   phone,
@@ -74,6 +78,9 @@ export function StreamScreen({
 
   useInput((input, key) => {
     if (input === 'q' || input === 'b' || key.escape) onStop()
+    // Phone sharing is a torrent-engine feature; direct streams have no local
+    // endpoint to hand to the phone.
+    if (stats?.backend === 'api') return
     // `l` is accepted in every phase: before the stream can serve a page the
     // request is queued and starts on 'ready', which is far better than a
     // keypress that silently does nothing.
@@ -87,6 +94,79 @@ export function StreamScreen({
         <Box>
           <Spinner />
           <Text dimColor> spawning engine…</Text>
+        </Box>
+      </Box>
+    )
+  }
+
+  /* ── direct (anime) stream: no torrent numbers, no fake progress ── */
+  if (stats.backend === 'api' && stats.direct) {
+    const d = stats.direct
+    const isError = stats.phase === 'error'
+    return (
+      <Box flexDirection="column" paddingTop={1} paddingLeft={2} width={width}>
+        <Breadcrumb parts={crumbs ?? ['search', 'stream']} />
+        <Box marginTop={1}>
+          <Text color={THEME.green}>▶ streaming directly</Text>
+          {player && <Text dimColor> via {player.label}</Text>}
+        </Box>
+        <Box marginTop={1}>
+          <Text bold color="#ffffff">
+            {d.title}
+          </Text>
+        </Box>
+        <Box marginTop={1}>
+          <Text>
+            episode <Text color={THEME.cyan}>E{pad2(d.episode)}</Text>
+            {d.episodeTitle ? <Text dimColor> "{oneLine(d.episodeTitle, 46)}"</Text> : null}
+            <Text dimColor> · audio </Text>
+            <Text color={THEME.cyan}>{d.audio}</Text>
+            <Text dimColor> · source </Text>
+            <Text color={THEME.pink}>{d.provider}</Text>
+          </Text>
+        </Box>
+        <Box marginTop={1}>
+          <Text>
+            <Text color={THEME.cyan}>direct stream</Text>
+            <Text dimColor> · HLS</Text>
+            <Text dimColor> · {d.subtitles.length} subtitle track{d.subtitles.length === 1 ? '' : 's'}</Text>
+          </Text>
+        </Box>
+        {d.referer && (
+          <Box>
+            <Text dimColor color={THEME.subtle}>
+              referer: {d.referer} (sent to the playlist, segments and subtitles)
+            </Text>
+          </Box>
+        )}
+        {player && (
+          <Box flexDirection="column" marginTop={1}>
+            <Text dimColor color={THEME.subtle}>
+              player: {player.label}
+              {player.detached ? ' — detached; press q here when you are done' : ''}
+            </Text>
+            {player.note && <Text color={THEME.yellow}>note: {oneLine(player.note, 180)}</Text>}
+          </Box>
+        )}
+        {d.skipNote && (
+          <Box marginTop={1}>
+            <Text color={THEME.yellow}>note: {oneLine(d.skipNote, 180)}</Text>
+          </Box>
+        )}
+        {isError && (
+          <Box marginTop={1}>
+            <Text color={THEME.red}>✗ {oneLine(stats.error ?? 'direct stream failed')}</Text>
+          </Box>
+        )}
+        <Box marginTop={1}>
+          <Text dimColor>
+            when the player closes, the next episode is offered · phone share is for torrent streams only
+          </Text>
+        </Box>
+        <Box marginTop={1}>
+          <Text dimColor>
+            <Text color={THEME.violet}>q</Text> stop and go back · <Text color={THEME.violet}>ctrl+c</Text> quit
+          </Text>
         </Box>
       </Box>
     )
@@ -113,8 +193,9 @@ export function StreamScreen({
 
   return (
     <Box flexDirection="column" paddingTop={1} paddingLeft={2} width={width}>
+      <Breadcrumb parts={crumbs ?? ['search', 'stream']} />
       {/* phase line */}
-      <Box>
+      <Box marginTop={1}>
         {stats.phase === 'connecting' || stats.phase === 'metadata' || stats.phase === 'ready' ? (
           <Text>
             <Spinner color={THEME.cyan} />
@@ -321,12 +402,14 @@ export function StreamScreen({
           paddingX={1}
           width={Math.min(width - 6, 60)}
         >
-          <Text color={THEME.red} bold>
-            {stats.error ?? 'unknown engine error'}
+          <Text color={THEME.red} bold wrap="truncate-end">
+            ✗ {oneLine(stats.error ?? 'unknown engine error')}
           </Text>
-          <Text dimColor>
-            {stats.errorHint ??
-              'hints: dead torrents (0 seeds) never deliver metadata · trackers may be blocked on this network · try another result'}
+          <Text dimColor wrap="truncate-end">
+            {oneLine(
+              stats.errorHint ??
+                'hints: dead torrents (0 seeds) never deliver metadata · trackers may be blocked on this network · try another result'
+            )}
           </Text>
           <Text dimColor color={THEME.subtle}>
             press q to go back and pick another torrent for this episode

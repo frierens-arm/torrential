@@ -61,7 +61,7 @@ export const DEFAULT_CONFIG: TorrentialConfig = {
   port: 8000,
   keep_cache: false,
   max_results: 40,
-  providers: ['piratebay', '1337x', 'nyaa'],
+  providers: ['piratebay', '1337x', 'nyaa', 'anime'],
   metadata_timeout: 45,
   search_timeout: 12,
   turbo: true,
@@ -217,12 +217,12 @@ export function loadConfig(explicitPath?: string): LoadConfigResult {
           } else {
             const hint = id.replace(/[^a-z0-9]/gi, '').toLowerCase()
             const close = PROVIDER_IDS.find(p => p.toLowerCase().includes(hint) && hint.length >= 3)
-            warnings.push(`config: unknown source "${id}" — ignoring it${close ? ` (did you mean "${close}"?)` : ' (valid: piratebay, 1337x, nyaa)'}`)
+            warnings.push(`config: unknown source "${id}" — ignoring it${close ? ` (did you mean "${close}"?)` : ` (valid: ${PROVIDER_IDS.join(', ')})`}`)
           }
         }
         config.providers = valid.length > 0 ? valid : config.providers
         if (valid.length === 0 && providers.length > 0) {
-          warnings.push('config: "providers" has no valid sources — falling back to defaults (piratebay, 1337x, nyaa)')
+          warnings.push(`config: "providers" has no valid sources — falling back to defaults (${PROVIDER_IDS.join(', ')})`)
         }
       }
 

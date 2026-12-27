@@ -4,12 +4,15 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import {
+  buildDirectPlayerLaunch,
   buildPlayerLaunch,
   detectInstalledPlayers,
   findOnPath,
+  hasMpvSkipScript,
   resolveLaunchChain,
   killPlayer
 } from '../src/utils/players.js'
+import type { DirectPlaybackSpec } from '../src/utils/direct.js'
 import type { InstalledPlayer } from '../src/utils/players.js'
 
 const URL = 'http://127.0.0.1:8000/webtorrent/abc/episode.mkv'
@@ -58,6 +61,76 @@ describe('buildPlayerLaunch', () => {
     const launch = buildPlayerLaunch(custom, URL, ['-fs'])
     assert.deepEqual(launch.args, [URL, '-fs'])
     assert.equal(launch.name, 'myplayer')
+  })
+})
+
+const directSpec: DirectPlaybackSpec = {
+  url: 'https://cdn.example/master.m3u8',
+  referer: 'https://megaplay.buzz/',
+  title: 'Frieren: Beyond Journey’s End S01E01',
+  subtitleUrl: 'https://subs.example/eng.vtt',
+  intro: { start: 0, end: 89 },
+  outro: { start: 1460, end: 1549 }
+}
+
+describe('buildDirectPlayerLaunch', () => {
+  it('passes referer, hls demuxer, subtitle, title and skip times to mpv', () => {
+    const launch = buildDirectPlayerLaunch(mpv, directSpec, [])
+    assert.equal(launch.name, 'mpv')
+    assert.ok(launch.args.includes('--referrer=https://megaplay.buzz/'))
+    assert.ok(launch.args.includes('--http-header-fields=Referer: https://megaplay.buzz/'))
+    assert.ok(launch.args.includes('--demuxer-lavf-format=hls'))
+    assert.ok(launch.args.includes('--sub-file=https://subs.example/eng.vtt'))
+    assert.ok(launch.args.includes('--force-media-title=Frieren: Beyond Journey’s End S01E01'))
+    assert.ok(
+      launch.args.includes('--script-opts=skip-op_start=0,skip-op_end=89,skip-ed_start=1460,skip-ed_end=1549')
+    )
+    assert.ok(launch.args.includes('--cache-secs=90'))
+    assert.ok(launch.args.includes('https://cdn.example/master.m3u8'))
+  })
+
+  it('keeps explicit player_flags instead of the mpv defaults', () => {
+    const launch = buildDirectPlayerLaunch(mpv, { url: directSpec.url, title: 'Show S01E01' }, ['--no-audio'])
+    assert.ok(launch.args.includes('--no-audio'))
+    assert.ok(!launch.args.includes('--cache-secs=90'))
+    assert.ok(!launch.args.some(a => a.startsWith('--script-opts=')))
+    assert.ok(!launch.args.some(a => a.startsWith('--referrer=')))
+  })
+
+  it('forwards direct flags to IINA through --mpv-*', () => {
+    const launch = buildDirectPlayerLaunch(iina, directSpec, [], 90)
+    assert.equal(launch.name, 'IINA')
+    assert.deepEqual(launch.args.slice(0, 3), [
+      '--mpv-start=90',
+      '--mpv-referrer=https://megaplay.buzz/',
+      '--mpv-http-header-fields=Referer: https://megaplay.buzz/'
+    ])
+    assert.ok(launch.args.includes('--mpv-demuxer-lavf-format=hls'))
+    assert.ok(launch.args.includes('--mpv-sub-file=https://subs.example/eng.vtt'))
+    assert.ok(launch.args.includes('--mpv-force-media-title=Frieren: Beyond Journey’s End S01E01'))
+    assert.ok(launch.args.includes('--no-stdin'))
+    assert.ok(launch.args.includes('https://cdn.example/master.m3u8'))
+  })
+
+  it('passes the referer and subtitle to VLC', () => {
+    const launch = buildDirectPlayerLaunch(vlc, directSpec, [])
+    assert.equal(launch.name, 'VLC')
+    assert.ok(launch.args.includes('--http-referrer=https://megaplay.buzz/'))
+    assert.ok(launch.args.includes('--sub-file=https://subs.example/eng.vtt'))
+    assert.ok(launch.args.includes('--play-and-exit'))
+    assert.ok(launch.args.includes('https://cdn.example/master.m3u8'))
+  })
+})
+
+describe('hasMpvSkipScript', () => {
+  it('detects a skip script in the scripts directory', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'torrential-mpv-'))
+    assert.equal(hasMpvSkipScript([path.join(dir, 'missing')]), false)
+    assert.equal(hasMpvSkipScript([dir]), false)
+    fs.writeFileSync(path.join(dir, 'other.lua'), '')
+    assert.equal(hasMpvSkipScript([dir]), false)
+    fs.writeFileSync(path.join(dir, 'skip-intro.lua'), '')
+    assert.equal(hasMpvSkipScript([dir]), true)
   })
 })
 

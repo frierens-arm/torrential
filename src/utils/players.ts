@@ -1,7 +1,9 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { log, logError } from './log.js'
+import { buildSkipScriptOpts, type DirectPlaybackSpec } from './direct.js'
 
 /** A player we found installed on this machine. */
 export interface InstalledPlayer {
@@ -221,6 +223,170 @@ function openerLaunch(opener: PlayerLaunch, url: string): PlayerLaunch {
     return { ...opener, args: ['/c', 'start', '', url] }
   }
   return { ...opener, args: [url] }
+}
+
+/* ------------------------------------------------------------------ *
+ * Direct streams (anime HLS): referer + subtitle + skip times
+ * ------------------------------------------------------------------ */
+
+/**
+ * mpv argv for a direct HLS stream: the referer goes to every request
+ * (playlist, variant playlists, segments, subtitle), the demuxer is forced to
+ * HLS, the chosen VTT is loaded, and skip times ride on --script-opts when
+ * present. The default smooth flags still apply only with no player_flags.
+ */
+function buildMpvDirectArgs(
+  spec: DirectPlaybackSpec,
+  flags: string[],
+  startSecs: number | null
+): string[] {
+  const args: string[] = []
+  const start = startSecs !== null && startSecs > 0 ? Math.floor(startSecs) : null
+  if (start !== null) args.push(`--start=${start}`)
+  if (spec.referer) {
+    args.push(`--referrer=${spec.referer}`)
+    // --referrer covers media requests; the header field also covers the
+    // subtitle download on players that do not inherit it.
+    args.push(`--http-header-fields=Referer: ${spec.referer}`)
+  }
+  args.push('--demuxer-lavf-format=hls')
+  if (spec.subtitleUrl) args.push(`--sub-file=${spec.subtitleUrl}`)
+  args.push(`--force-media-title=${spec.title}`)
+  const skipOpts = buildSkipScriptOpts(spec.intro, spec.outro)
+  if (skipOpts) args.push(`--script-opts=${skipOpts}`)
+  args.push(spec.url, ...(flags.length > 0 ? flags : MPV_SMOOTH_DEFAULTS))
+  return args
+}
+
+/** Build the argv for a known player receiving a direct HLS stream. */
+export function buildDirectPlayerLaunch(
+  player: InstalledPlayer,
+  spec: DirectPlaybackSpec,
+  flags: string[],
+  startSecs: number | null = null
+): PlayerLaunch {
+  const args: string[] = []
+  let name = player.name
+  const start = startSecs !== null && startSecs > 0 ? Math.floor(startSecs) : null
+  const skipOpts = buildSkipScriptOpts(spec.intro, spec.outro)
+  if (player.how === 'custom') {
+    name = path.basename(player.command)
+    args.push(spec.url, ...flags)
+  } else if (player.name === 'iina') {
+    // iina-cli forwards --mpv-* options to mpv; positional URL stays last.
+    if (start !== null) args.push(`--mpv-start=${start}`)
+    if (spec.referer) {
+      args.push(`--mpv-referrer=${spec.referer}`)
+      args.push(`--mpv-http-header-fields=Referer: ${spec.referer}`)
+    }
+    args.push('--mpv-demuxer-lavf-format=hls')
+    if (spec.subtitleUrl) args.push(`--mpv-sub-file=${spec.subtitleUrl}`)
+    args.push(`--mpv-force-media-title=${spec.title}`)
+    if (skipOpts) args.push(`--mpv-script-opts=${skipOpts}`)
+    args.push('--no-stdin', '--keep-running', spec.url, ...flags)
+    name = 'IINA'
+  } else if (player.name === 'vlc') {
+    const base = flags.length > 0 ? flags : VLC_SMOOTH_DEFAULTS
+    const all = base.includes('--play-and-exit') ? base : [...base, '--play-and-exit']
+    if (start !== null) args.push(`--start-time=${start}`)
+    if (spec.referer) args.push(`--http-referrer=${spec.referer}`)
+    if (spec.subtitleUrl) args.push(`--sub-file=${spec.subtitleUrl}`)
+    args.push(spec.url, ...all)
+    name = 'VLC'
+  } else {
+    args.push(...buildMpvDirectArgs(spec, flags, startSecs))
+  }
+  return {
+    name,
+    kind: 'player',
+    command: player.command,
+    args,
+    detached: false,
+    startSecs: player.how === 'custom' ? null : start
+  }
+}
+
+/**
+ * Resolve the launch chain for a direct stream. mpv comes first, then VLC,
+ * then IINA, because these can send the Referer header and take the direct
+ * flags. The system URL opener is skipped: it cannot send the referer, and
+ * every request without it gets 403. An explicit configured player still
+ * wins (the user asked for it).
+ */
+export function resolveDirectLaunchChain(
+  preference: string,
+  fallbacks: string[],
+  spec: DirectPlaybackSpec,
+  flags: string[],
+  startSecs: number | null = null
+): { chain: PlayerLaunch[]; note?: string } {
+  const installed = cachedInstalledPlayers()
+  const byName = new Map(installed.map(p => [p.name, p]))
+  const chain: PlayerLaunch[] = []
+  let note: string | undefined
+  const pref = (preference ?? '').trim()
+
+  if (pref && pref !== 'system') {
+    if (byName.has(pref)) {
+      chain.push(buildDirectPlayerLaunch(byName.get(pref)!, spec, flags, startSecs))
+    } else if (pref.includes('/') || pref.includes('\\')) {
+      if (isExecutable(pref)) {
+        chain.push(
+          buildDirectPlayerLaunch(
+            { name: path.basename(pref), command: pref, how: 'custom' },
+            spec,
+            flags,
+            startSecs
+          )
+        )
+      } else {
+        note = `configured player "${pref}" does not exist — falling back to mpv/vlc/iina`
+      }
+    } else {
+      note = `configured player "${pref}" is not installed — falling back to mpv/vlc/iina`
+    }
+  }
+
+  for (const name of ['mpv', 'vlc', 'iina', ...fallbacks]) {
+    const player = byName.get(name)
+    if (!player) continue
+    const launch = buildDirectPlayerLaunch(player, spec, flags, startSecs)
+    if (!chain.some(c => c.command === launch.command)) chain.push(launch)
+  }
+  return { chain, note }
+}
+
+/** Candidate directories where mpv loads user scripts from. */
+export function mpvSkipScriptDirs(): string[] {
+  const home = os.homedir()
+  const dirs: string[] = []
+  const xdg = process.env.XDG_CONFIG_HOME
+  if (xdg) dirs.push(path.join(xdg, 'mpv', 'scripts'))
+  if (isWindows()) {
+    const appData = process.env.APPDATA ?? path.join(home, 'AppData', 'Roaming')
+    dirs.push(path.join(appData, 'mpv', 'scripts'))
+  } else {
+    dirs.push(path.join(home, '.config', 'mpv', 'scripts'))
+    if (isMac()) dirs.push(path.join(home, 'Library', 'Application Support', 'mpv', 'scripts'))
+  }
+  return dirs
+}
+
+/**
+ * Best-effort check for an installed mpv skip script (ani-skip or similar).
+ * A missing script never blocks the launch: it only changes the UI note.
+ */
+export function hasMpvSkipScript(dirs: string[] = mpvSkipScriptDirs()): boolean {
+  for (const dir of dirs) {
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        if (/skip/i.test(name) && /\.(lua|js)$/i.test(name)) return true
+      }
+    } catch {
+      /* directory missing or unreadable */
+    }
+  }
+  return false
 }
 
 /**

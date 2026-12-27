@@ -5,8 +5,10 @@ import type { StreamStats, TorrentFileInfo } from '../../types.js'
 import { THEME } from '../../constants.js'
 import { formatBytes, padEnd, padStart, truncate } from '../../utils/format.js'
 import { useTerminalSize } from '../hooks/useTerminal.js'
+import { Breadcrumb } from '../components/Chrome.js'
 
 export interface FilePickerScreenProps {
+  crumbs?: string[]
   /** Engine snapshot in the 'picking' phase (carries `files`). */
   stats: StreamStats
   /** Optional episode hint: pre-highlight its file and badge it. */
@@ -22,6 +24,7 @@ export interface FilePickerScreenProps {
  * files stay reachable at the bottom for the rare deliberate pick.
  */
 export function FilePickerScreen({
+  crumbs,
   stats,
   wanted,
   onPick,
@@ -109,12 +112,9 @@ export function FilePickerScreen({
 
   return (
     <Box flexDirection="column" width={width} paddingTop={1}>
-      {/* breadcrumb */}
-      <Box paddingLeft={1}>
+      <Breadcrumb parts={crumbs ?? ['search', 'stream', 'file picker']} />
+      <Box paddingLeft={1} marginTop={1}>
         <Text>
-          <Text color={THEME.violet} bold>
-            ❯{' '}
-          </Text>
           <Text bold>{truncate(stats.title, Math.max(24, width - 44))}</Text>
         </Text>
       </Box>

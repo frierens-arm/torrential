@@ -217,6 +217,16 @@ export function seedColor(seeders: number): string {
  * ------------------------------------------------------------------ */
 
 /**
+ * Collapse multi-line error text into one readable line. Errors shown in the
+ * TUI are never raw stacks; this trims whitespace and caps the length.
+ */
+export function oneLine(text: string, max = 160): string {
+  const flat = String(text ?? '').replace(/\s+/g, ' ').trim()
+  if (flat.length <= max) return flat
+  return flat.slice(0, Math.max(1, max - 1)) + '…'
+}
+
+/**
  * Collapse a provider error into one short word for the status chips,
  * so a blocked scraper reads as "✗ 1337x blocked" instead of a truncated
  * wall of red text above the results. The full message moves to the

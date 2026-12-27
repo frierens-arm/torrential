@@ -2,11 +2,12 @@ import type { Provider, ProviderInfo, SearchEvent, SearchMode, SearchResult } fr
 import { piratebayProvider } from './piratebay.js'
 import { x1337Provider } from './x1337.js'
 import { nyaaProvider } from './nyaa.js'
+import { animeProvider } from './anime.js'
 import { toTvResult } from '../utils/tv.js'
 import { classifyTitle } from '../utils/classify.js'
 import { log, logError } from '../utils/log.js'
 
-export const ALL_PROVIDERS: Provider[] = [piratebayProvider, x1337Provider, nyaaProvider]
+export const ALL_PROVIDERS: Provider[] = [piratebayProvider, x1337Provider, nyaaProvider, animeProvider]
 
 export function providerById(id: string): Provider | undefined {
   return ALL_PROVIDERS.find(p => p.info.id === id)
@@ -107,7 +108,7 @@ export async function* runSearch(
           .map(r => tagRow(r, provider.info.id))
           // 2.0.0 compatibility: tv mode is the ONLY path that still drops
           // non-episodic rows (movies must never surface in the TV tiers).
-          .filter(r => opts.mode !== 'tv' || (r.show !== undefined && r.scope !== undefined))
+          .filter(r => opts.mode !== 'tv' || r.anime === true || (r.show !== undefined && r.scope !== undefined))
           .filter(r => {
             const key = resultKey(r)
             if (seen.has(key)) return false
@@ -245,6 +246,9 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string, signal
  * dropped, outside tv mode).
  */
 function tagRow(r: SearchResult, providerId: string): SearchResult {
+  // Anime rows are already shaped by the provider: a show row must stay a
+  // show row (not be re-parsed as a torrent release title).
+  if (r.anime) return r
   const shaped = toTvResult(r)
   const cls = classifyTitle(r.title, providerId)
   return { ...shaped, media: { kind: cls.kind, confidence: cls.confidence } }
@@ -258,5 +262,6 @@ export function normalizeTitle(title: string): string {
 /** Stable dedupe id: prefer info hash, fall back to title+size. */
 export function resultKey(r: SearchResult): string {
   if (r.infoHash) return r.infoHash
+  if (r.anime) return r.id
   return `${normalizeTitle(r.title)}|${r.sizeBytes}`
 }

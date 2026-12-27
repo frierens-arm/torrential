@@ -15,10 +15,12 @@ const SOURCE_ALIASES: Record<string, string> = {
   x1337: '1337x',
   leet: '1337x',
   nyaa: 'nyaa',
-  'nyaa.si': 'nyaa'
+  'nyaa.si': 'nyaa',
+  anime: 'anime',
+  hiyori: 'anime'
 }
 
-export const SOURCE_HINT = 'valid sources: piratebay (tpb), 1337x, nyaa'
+export const SOURCE_HINT = 'valid sources: piratebay (tpb), 1337x, nyaa, anime'
 
 export interface SourcesParseResult {
   /** Canonical ids in display order, or null when the input was invalid. */

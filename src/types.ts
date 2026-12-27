@@ -45,6 +45,23 @@ export type TvScope =
       complete?: boolean
     }
 
+/** One subtitle track returned by the streaming API (a VTT file). */
+export interface StreamSubtitle {
+  url: string
+  label: string
+  language?: string | null
+  default?: boolean
+}
+
+/** Intro/outro window in seconds, used for skip times. */
+export interface SkipRange {
+  start: number
+  end: number
+}
+
+/** Audio track for an anime episode. */
+export type AudioTrack = 'sub' | 'dub'
+
 /** One row of the results table. */
 export interface SearchResult {
   /** Stable dedupe id: infoHash when known, else `${provider}:${normalizedTitle}:${sizeBytes}`. */
@@ -85,6 +102,45 @@ export interface SearchResult {
    * feed the TV tiers; 'unknown' degrades silently to the 2.0.0 flow.
    */
   media?: { kind: MediaKind; confidence: number }
+
+  /* ── direct-stream (anime) fields — absent on torrent rows ── */
+
+  /** True for rows backed by a streaming API, not a torrent. */
+  anime?: boolean
+  /** AniList id of the show. */
+  anilistId?: number
+  /** MyAnimeList id when known (used for AniSkip). */
+  malId?: number
+  /** Episode number for an anime episode row. */
+  episodeNumber?: number
+  /** Audio track of this episode row. */
+  audio?: AudioTrack
+  /** Playable HLS playlist URL. */
+  streamUrl?: string
+  /** HTTP Referer required by the playlist, variants, segments and subtitles. */
+  referer?: string
+  /** Subtitle tracks returned with the watch response. */
+  subtitles?: StreamSubtitle[]
+  /** Intro window in seconds, when known. */
+  intro?: SkipRange | null
+  /** Outro window in seconds, when known. */
+  outro?: SkipRange | null
+  /** Streaming backend provider key (for example "bee" or "sun"). */
+  animeProvider?: string
+  /** Hiyori watch id ("watch/bee/154587/sub/anikoto-1"). */
+  animeWatchId?: string
+  /** Episode title returned by the API, when present. */
+  episodeTitle?: string
+  /** Show format for anime show rows ("TV", "MOVIE", …). */
+  animeFormat?: string
+  /** Release year for anime show rows. */
+  animeYear?: number
+  /** Total episode count for anime show rows. */
+  episodeCount?: number
+  /** Episode length in seconds from the streaming API, when present. */
+  episodeDurationSecs?: number
+  /** One-line error when a direct stream could not be resolved. */
+  streamError?: string
 }
 
 /* ------------------------------------------------------------------ *
@@ -180,6 +236,22 @@ export interface TorrentFileInfo {
   scopeLabel?: string
 }
 
+/** Info shown by StreamScreen for a direct (non-torrent) stream. */
+export interface DirectStreamInfo {
+  anilistId: number
+  malId?: number
+  title: string
+  episode: number
+  audio: AudioTrack
+  provider: string
+  episodeTitle?: string
+  streamUrl: string
+  referer?: string
+  subtitles: StreamSubtitle[]
+  /** Note about skip times and the mpv skip script, when relevant. */
+  skipNote?: string
+}
+
 /** Live snapshot rendered by the stream screen. */
 export interface StreamStats {
   phase: 'connecting' | 'metadata' | 'picking' | 'ready' | 'streaming' | 'done' | 'error' | 'stopped'
@@ -244,6 +316,8 @@ export interface StreamStats {
    * reserved slot for a future direct-streaming fallback service.
    */
   backend: 'torrent' | 'api'
+  /** Present only for direct (api) streams. */
+  direct?: DirectStreamInfo
   error?: string
   /** Actionable next step shown with the error (dead swarm, port clash…). */
   errorHint?: string

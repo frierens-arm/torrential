@@ -4,8 +4,10 @@ import type { SeasonRef, SeasonRow } from '../../utils/tv.js'
 import { THEME } from '../../constants.js'
 import { formatBytes, padEnd, padStart, qualityBadge, seedColor, truncate } from '../../utils/format.js'
 import { useTerminalSize } from '../hooks/useTerminal.js'
+import { Breadcrumb } from '../components/Chrome.js'
 
 export interface SeasonScreenProps {
+  crumbs: string[]
   show: string
   rows: SeasonRow[]
   /** Supplementary smart-search indicator ("hunting season packs…"). */
@@ -22,6 +24,7 @@ export interface SeasonScreenProps {
  * numbering) bucket. ⏎ dives into episodes (or the pack's torrent list).
  */
 export function SeasonScreen({
+  crumbs,
   show,
   rows,
   hunting,
@@ -70,12 +73,9 @@ export function SeasonScreen({
 
   return (
     <Box flexDirection="column" width={width} paddingTop={1}>
-      {/* breadcrumb */}
-      <Box paddingLeft={1}>
+      <Breadcrumb parts={crumbs} />
+      <Box paddingLeft={1} marginTop={1}>
         <Text>
-          <Text color={THEME.violet} bold>
-            ❯{' '}
-          </Text>
           <Text bold>{show}</Text>
           <Text dimColor>{`  ·  ${rows.length} seasons found · pick a season to browse episodes`}</Text>
         </Text>
@@ -145,7 +145,7 @@ export function SeasonScreen({
       <Box marginTop={1} paddingLeft={1}>
         <Text dimColor>
           <Text color={THEME.violet}>j/k ↑↓</Text> navigate · <Text color={THEME.violet}>⏎</Text>{' '}
-          browse episodes · <Text color={THEME.violet}>b/q</Text> back to series ·{' '}
+          browse episodes · <Text color={THEME.violet}>b/q</Text> back to results ·{' '}
           <Text color={THEME.violet}>ctrl+c</Text> quit
         </Text>
       </Box>

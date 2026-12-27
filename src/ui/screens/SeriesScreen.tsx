@@ -4,12 +4,14 @@ import type { ProviderStatus } from '../../types.js'
 import type { SeriesSummary } from '../../utils/tv.js'
 import { seasonsLabel } from '../../utils/tv.js'
 import { THEME } from '../../constants.js'
-import { padEnd, padStart, seedColor, truncate } from '../../utils/format.js'
+import { oneLine, padEnd, padStart, seedColor, truncate } from '../../utils/format.js'
+import { Breadcrumb } from '../components/Chrome.js'
 import { DivePhrase, ProviderChips } from '../components/ProviderChips.js'
 import { WaveLine } from '../components/WaveLine.js'
 import { useTerminalSize } from '../hooks/useTerminal.js'
 
 export interface SeriesScreenProps {
+  crumbs: string[]
   query: string
   series: SeriesSummary[]
   statuses: ProviderStatus[]
@@ -48,6 +50,7 @@ function columnWidths(width: number): {
  * the season browser for the highlighted show.
  */
 export function SeriesScreen({
+  crumbs,
   query,
   series,
   statuses,
@@ -64,7 +67,7 @@ export function SeriesScreen({
       if (series.length > 0) onPick(series[Math.min(selected, series.length - 1)])
       return
     }
-    if (input === 'q' || key.escape) {
+    if (input === 'q' || input === 'b' || key.escape) {
       onBack()
       return
     }
@@ -122,12 +125,10 @@ export function SeriesScreen({
 
   return (
     <Box flexDirection="column" width={width} paddingTop={1}>
+      <Breadcrumb parts={crumbs} />
       {/* query echo */}
-      <Box paddingLeft={1}>
+      <Box paddingLeft={1} marginTop={1}>
         <Text>
-          <Text color={THEME.violet} bold>
-            ❯{' '}
-          </Text>
           <Text bold>{`"${query}"`}</Text>
           {series.length > 0 && (
             <Text dimColor>{`  ·  ${series.length} shows · grouped by series`}</Text>
@@ -205,8 +206,8 @@ export function SeriesScreen({
         {allFailed && !settling && (
           <Box flexDirection="column" paddingLeft={1} marginTop={2}>
             {statuses.map(s => (
-              <Text key={s.id} color={THEME.red}>
-                ✗ {s.label}: {s.error}
+              <Text key={s.id} color={THEME.red} wrap="truncate-end">
+                ✗ {s.label}: {oneLine(s.error ?? 'failed')}
               </Text>
             ))}
             <Text dimColor>
@@ -220,8 +221,8 @@ export function SeriesScreen({
       {partialFailure && !settling && (
         <Box flexDirection="column" paddingLeft={1} marginTop={1}>
           {failedSources.map(s => (
-            <Text key={s.id} color={THEME.subtle}>
-              ⚠ {s.label}: {s.error}
+            <Text key={s.id} color={THEME.subtle} wrap="truncate-end">
+              ⚠ {s.label}: {oneLine(s.error ?? 'failed')}
             </Text>
           ))}
           <Text dimColor color={THEME.subtle}>
@@ -242,8 +243,8 @@ export function SeriesScreen({
         <Text dimColor>
           <Text color={THEME.violet}>j/k ↑↓</Text> navigate · <Text color={THEME.violet}>⏎</Text>{' '}
           browse seasons · <Text color={THEME.violet}>g/G</Text> top/bottom ·{' '}
-          <Text color={THEME.violet}>PgUp/PgDn</Text> page · <Text color={THEME.violet}>q</Text>{' '}
-          new search · <Text color={THEME.violet}>ctrl+c</Text> quit
+          <Text color={THEME.violet}>PgUp/PgDn</Text> page · <Text color={THEME.violet}>b/q</Text>{' '}
+          back to results · <Text color={THEME.violet}>ctrl+c</Text> quit
         </Text>
       </Box>
     </Box>

@@ -9,6 +9,8 @@ describe('parseSourcesFlag', () => {
     assert.deepEqual(parseSourcesFlag('1337').providers, ['1337x'])
     assert.deepEqual(parseSourcesFlag('x1337').providers, ['1337x'])
     assert.deepEqual(parseSourcesFlag('nyaa.si').providers, ['nyaa'])
+    assert.deepEqual(parseSourcesFlag('anime').providers, ['anime'])
+    assert.deepEqual(parseSourcesFlag('hiyori').providers, ['anime'])
   })
 
   it('keeps display order and drops duplicates', () => {

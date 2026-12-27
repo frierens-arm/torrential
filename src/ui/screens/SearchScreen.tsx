@@ -8,8 +8,10 @@ import { THEME } from '../../constants.js'
 import { parseSlashCommand } from '../../utils/commands.js'
 import { themeList, themeId } from '../../themes.js'
 import { useTerminalSize } from '../hooks/useTerminal.js'
+import { Breadcrumb } from '../components/Chrome.js'
 
 export interface SearchScreenProps {
+  crumbs?: string[]
   initialQuery: string
   onSubmit: (text: string) => void
   warnings: string[]
@@ -40,6 +42,7 @@ export interface SearchScreenProps {
  * move the highlight, ⏎ applies + saves, esc/q dismisses.
  */
 export function SearchScreen({
+  crumbs,
   initialQuery,
   onSubmit,
   warnings,
@@ -131,6 +134,9 @@ export function SearchScreen({
 
   return (
     <Box flexDirection="column" alignItems="center" width={width} paddingTop={verticalPad}>
+      <Box width={width}>
+        <Breadcrumb parts={crumbs ?? ['search']} />
+      </Box>
       <Logo width={width} />
       <Box marginTop={1}>
         <Tagline />
@@ -162,19 +168,30 @@ export function SearchScreen({
 
       <Box marginTop={2} flexDirection="row">
         <Text dimColor>type a </Text>
-        <Text color={THEME.violet}>show</Text>
+        <Text color={THEME.violet}>show, movie or anime</Text>
         <Text dimColor> · paste a </Text>
         <Text color={THEME.violet}>magnet</Text>
         <Text dimColor> · </Text>
         <Text color={THEME.violet}>/theme</Text>
-        <Text dimColor> skins · </Text>
+        <Text dimColor> · </Text>
         <Text color={THEME.violet}>/mode</Text>
-        <Text dimColor> tv/movies · ⏎ dive · ctrl+c surface</Text>
+        <Text dimColor> · type / for options · ⏎ search · ctrl+c quit</Text>
       </Box>
+
+      {!showThemeList && value.startsWith('/') && (
+        <Box marginTop={1} flexDirection="column" width={Math.min(width - 4, 76)}>
+          <Text dimColor wrap="wrap">
+            <Text color={THEME.violet}>/theme</Text> pick a skin ·{' '}
+            <Text color={THEME.violet}>/theme &lt;name&gt;</Text> apply + save ·{' '}
+            <Text color={THEME.violet}>/mode</Text> show mode ·{' '}
+            <Text color={THEME.violet}>/mode &lt;auto|tv|movies&gt;</Text> set for next search
+          </Text>
+        </Box>
+      )}
 
       <Box marginTop={1}>
         <Text dimColor color={THEME.subtle}>
-          series → seasons → episodes · sources: apibay.org · 1337x.to · nyaa.si
+          one list: anime direct streams + torrent shows and movies · sources: apibay.org · 1337x.to · nyaa.si · api.hiyori.tv
         </Text>
       </Box>
 

@@ -80,7 +80,7 @@ const HELP = `
                             (default: ~/Movies/torrential on macOS,
                              ~/Videos/torrential elsewhere)
         --keep-dir <path>   where --keep parks files (also config "keep_directory")
-        --sources <list>    comma list to search this session: tpb, 1337x, nyaa
+        --sources <list>    comma list to search this session: tpb, 1337x, nyaa, anime
         --mode <name>       content mode for this session: auto (default,
                             shows + movies), tv, or movies. /mode in the
                             search bar shows, applies and saves it

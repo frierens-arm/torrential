@@ -6,8 +6,12 @@ import { pad2 } from '../../utils/tv.js'
 import { THEME } from '../../constants.js'
 import { formatBytes, padEnd, padStart, qualityBadge, seedColor, truncate } from '../../utils/format.js'
 import { useTerminalSize } from '../hooks/useTerminal.js'
+import { Breadcrumb } from '../components/Chrome.js'
 
 export interface EpisodeScreenProps {
+  crumbs: string[]
+  /** Continuity line ("finished E01 — next up E02 · ⏎ to play"). */
+  note?: string | null
   show: string
   /** "Season 2" · "Specials" · "Episodes" (absolute bucket). */
   label: string
@@ -40,6 +44,8 @@ interface Row {
  * episodes ("covered by S02E01-E04") are flagged.
  */
 export function EpisodeScreen({
+  crumbs,
+  note,
   show,
   label,
   rows,
@@ -120,12 +126,9 @@ export function EpisodeScreen({
 
   return (
     <Box flexDirection="column" width={width} paddingTop={1}>
-      {/* breadcrumb */}
-      <Box paddingLeft={1}>
+      <Breadcrumb parts={crumbs} />
+      <Box paddingLeft={1} marginTop={1}>
         <Text>
-          <Text color={THEME.violet} bold>
-            ❯{' '}
-          </Text>
           <Text bold>{show}</Text>
           <Text color={THEME.subtle}> › </Text>
           <Text bold color={THEME.cyan}>
@@ -137,6 +140,12 @@ export function EpisodeScreen({
           </Text>
         </Text>
       </Box>
+
+      {note && (
+        <Box paddingLeft={1} marginTop={1}>
+          <Text color={THEME.green}>→ {note}</Text>
+        </Box>
+      )}
 
       {hunting && (
         <Box paddingLeft={1} marginTop={1}>
@@ -239,7 +248,7 @@ export function EpisodeScreen({
           <Text color={THEME.violet}>j/k ↑↓</Text> navigate · <Text color={THEME.violet}>⏎</Text>{' '}
           pick episode / pack · <Text color={THEME.violet}>g/G</Text> top/bottom ·{' '}
           <Text color={THEME.violet}>PgUp/PgDn</Text> page · <Text color={THEME.violet}>b/q</Text>{' '}
-          back · <Text color={THEME.violet}>ctrl+c</Text> quit
+          back to seasons · <Text color={THEME.violet}>ctrl+c</Text> quit
         </Text>
       </Box>
     </Box>
