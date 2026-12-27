@@ -51,3 +51,73 @@ export function parseSourcesFlag(value: string): SourcesParseResult {
   }
   return { providers: PROVIDER_IDS.filter(id => ids.includes(id)) }
 }
+
+/* ------------------------------------------------------------------ *
+ * --stream-sources flag: pick which stream-lane sources this session uses
+ * ------------------------------------------------------------------ */
+
+/**
+ * Canonical stream source ids: anime (hiyori, anicli) and movie/TV
+ * (vidsrc, twoembed, autoembed). Kept separate from the torrent provider
+ * ids above so --sources parsing stays unchanged.
+ */
+export const STREAM_SOURCE_IDS = ['hiyori', 'anicli', 'vidsrc', 'twoembed', 'autoembed'] as const
+export type StreamSourceId = (typeof STREAM_SOURCE_IDS)[number]
+
+/** Accepted spellings → canonical stream source ids. */
+const STREAM_SOURCE_ALIASES: Record<string, StreamSourceId> = {
+  hiyori: 'hiyori',
+  anicli: 'anicli',
+  'ani-cli': 'anicli',
+  vidsrc: 'vidsrc',
+  'vidsrc.buzz': 'vidsrc',
+  twoembed: 'twoembed',
+  '2embed': 'twoembed',
+  '2embed.cc': 'twoembed',
+  autoembed: 'autoembed',
+  'auto-embed': 'autoembed',
+  'autoembed.co': 'autoembed'
+}
+
+export const STREAM_SOURCE_HINT =
+  'valid stream sources: hiyori, anicli (ani-cli), vidsrc, twoembed (2embed), autoembed'
+
+/** Resolve one stream source spelling/alias to its canonical id, or null. */
+export function normalizeStreamSourceId(value: string): StreamSourceId | null {
+  if (typeof value !== 'string') return null
+  const key = value.trim().toLowerCase()
+  return STREAM_SOURCE_ALIASES[key] ?? null
+}
+
+export interface StreamSourcesParseResult {
+  /** Canonical ids in the order given (order = fallback priority), or null on error. */
+  sources: StreamSourceId[] | null
+  error?: string
+}
+
+/**
+ * Parse a comma-separated --stream-sources value ("hiyori,vidsrc"). User
+ * order is kept because stream sources are tried in order; duplicates are
+ * dropped and unknown ids are rejected loudly.
+ */
+export function parseStreamSourcesFlag(value: string): StreamSourcesParseResult {
+  const wanted = String(value ?? '')
+    .split(',')
+    .map(s => s.trim().toLowerCase())
+    .filter(Boolean)
+  if (wanted.length === 0) {
+    return {
+      sources: null,
+      error: `--stream-sources needs at least one source (${STREAM_SOURCE_HINT})`
+    }
+  }
+  const ids: StreamSourceId[] = []
+  for (const raw of wanted) {
+    const id = normalizeStreamSourceId(raw)
+    if (!id) {
+      return { sources: null, error: `unknown stream source "${raw}" — ${STREAM_SOURCE_HINT}` }
+    }
+    if (!ids.includes(id)) ids.push(id)
+  }
+  return { sources: ids }
+}

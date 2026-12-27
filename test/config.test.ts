@@ -3,7 +3,14 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { DEFAULT_CONFIG, loadConfig, normalizeModeName, saveConfig } from '../src/config.js'
+import {
+  DEFAULT_CONFIG,
+  PREFER_IDS,
+  loadConfig,
+  normalizeModeName,
+  normalizePreferName,
+  saveConfig
+} from '../src/config.js'
 
 function tempConfigFile(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'torrential-config-'))
@@ -117,5 +124,143 @@ describe('normalizeModeName', () => {
   it('rejects anything else', () => {
     assert.equal(normalizeModeName('series'), null)
     assert.equal(normalizeModeName(''), null)
+  })
+})
+
+describe('normalizePreferName', () => {
+  it('accepts auto, torrent and stream case-insensitively', () => {
+    assert.deepEqual([...PREFER_IDS], ['auto', 'torrent', 'stream'])
+    assert.equal(normalizePreferName('AUTO'), 'auto')
+    assert.equal(normalizePreferName(' Torrent '), 'torrent')
+    assert.equal(normalizePreferName('stream'), 'stream')
+  })
+
+  it('rejects anything else', () => {
+    assert.equal(normalizePreferName('anime'), null)
+    assert.equal(normalizePreferName(''), null)
+  })
+})
+
+describe('stream lane config keys', () => {
+  it('ships the documented defaults', () => {
+    assert.equal(DEFAULT_CONFIG.prefer, 'auto')
+    assert.deepEqual(DEFAULT_CONFIG.stream_sources, ['hiyori', 'vidsrc'])
+    assert.equal(DEFAULT_CONFIG.stream_relay, true)
+    assert.equal(DEFAULT_CONFIG.stream_timeout, 12)
+    assert.equal(DEFAULT_CONFIG.stream_fallback, true)
+    assert.equal(DEFAULT_CONFIG.mpv_ipc, true)
+  })
+
+  it('materializes the new keys on first run', () => {
+    const file = tempConfigFile()
+    loadConfig(file)
+    const written = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>
+    assert.equal(written.prefer, 'auto')
+    assert.deepEqual(written.stream_sources, ['hiyori', 'vidsrc'])
+    assert.equal(written.stream_relay, true)
+    assert.equal(written.stream_timeout, 12)
+    assert.equal(written.stream_fallback, true)
+    assert.equal(written.mpv_ipc, true)
+  })
+
+  it('accepts valid stream lane values and normalizes stream source aliases', () => {
+    const file = tempConfigFile()
+    writeConfig(file, {
+      prefer: 'Stream',
+      stream_sources: ['vidsrc', '2embed', 'hiyori', 'vidsrc', 'ani-cli'],
+      stream_relay: false,
+      stream_timeout: 20,
+      stream_fallback: false,
+      mpv_ipc: false
+    })
+    const { config, warnings } = loadConfig(file)
+    assert.deepEqual(warnings, [])
+    assert.equal(config.prefer, 'stream')
+    // User order is kept (fallback priority), duplicates/aliases collapse.
+    assert.deepEqual(config.stream_sources, ['vidsrc', 'twoembed', 'hiyori', 'anicli'])
+    assert.equal(config.stream_relay, false)
+    assert.equal(config.stream_timeout, 20)
+    assert.equal(config.stream_fallback, false)
+    assert.equal(config.mpv_ipc, false)
+  })
+
+  it('falls back to auto and warns on an unknown prefer value', () => {
+    const file = tempConfigFile()
+    writeConfig(file, { prefer: 'direct' })
+    const { config, warnings } = loadConfig(file)
+    assert.equal(config.prefer, 'auto')
+    assert.ok(warnings.some(w => w.includes('\"prefer\"') && w.includes('auto, torrent, stream')))
+  })
+
+  it('drops unknown stream source ids and warns, keeping the valid ones', () => {
+    const file = tempConfigFile()
+    writeConfig(file, { stream_sources: ['hiyori', 'notasource', 'vidsrc'] })
+    const { config, warnings } = loadConfig(file)
+    assert.deepEqual(config.stream_sources, ['hiyori', 'vidsrc'])
+    assert.ok(warnings.some(w => w.includes('unknown stream source \"notasource\"')))
+    assert.ok(warnings.some(w => w.includes('valid: hiyori, anicli, vidsrc, twoembed, autoembed')))
+  })
+
+  it('keeps the defaults and warns when no stream source id is valid', () => {
+    const file = tempConfigFile()
+    writeConfig(file, { stream_sources: ['nope', 'nada'] })
+    const { config, warnings } = loadConfig(file)
+    assert.deepEqual(config.stream_sources, DEFAULT_CONFIG.stream_sources)
+    assert.ok(warnings.some(w => w.includes('\"stream_sources\" has no valid sources')))
+  })
+
+  it('warns on a non-array stream_sources and leaves defaults', () => {
+    const file = tempConfigFile()
+    writeConfig(file, { stream_sources: 'vidsrc' })
+    const { config, warnings } = loadConfig(file)
+    assert.deepEqual(config.stream_sources, DEFAULT_CONFIG.stream_sources)
+    assert.ok(warnings.some(w => w.includes('\"stream_sources\" must be an array of strings')))
+  })
+
+  it('rejects an out-of-range stream_timeout', () => {
+    const file = tempConfigFile()
+    writeConfig(file, { stream_timeout: 1 })
+    const { config, warnings } = loadConfig(file)
+    assert.equal(config.stream_timeout, DEFAULT_CONFIG.stream_timeout)
+    assert.ok(warnings.some(w => w.includes('\"stream_timeout\"') && w.includes('between 3 and 120')))
+    writeConfig(file, { stream_timeout: 500 })
+    assert.equal(loadConfig(file).config.stream_timeout, DEFAULT_CONFIG.stream_timeout)
+  })
+
+  it('warns on non-boolean stream flags instead of coercing', () => {
+    const file = tempConfigFile()
+    writeConfig(file, { stream_relay: 'no', stream_fallback: 1, mpv_ipc: 'yes' })
+    const { config, warnings } = loadConfig(file)
+    assert.equal(config.stream_relay, true)
+    assert.equal(config.stream_fallback, true)
+    assert.equal(config.mpv_ipc, true)
+    for (const key of ['stream_relay', 'stream_fallback', 'mpv_ipc']) {
+      assert.ok(warnings.some(w => w.includes(`\"${key}\" must be true or false`)), `missing warning for ${key}`)
+    }
+  })
+
+  it('round-trips the stream lane keys through saveConfig', () => {
+    const file = tempConfigFile()
+    const base = loadConfig(file).config
+    saveConfig(
+      {
+        ...base,
+        prefer: 'stream',
+        stream_sources: ['vidsrc', 'twoembed'],
+        stream_relay: false,
+        stream_timeout: 30,
+        stream_fallback: false,
+        mpv_ipc: false
+      },
+      file
+    )
+    const reread = loadConfig(file)
+    assert.deepEqual(reread.warnings, [])
+    assert.equal(reread.config.prefer, 'stream')
+    assert.deepEqual(reread.config.stream_sources, ['vidsrc', 'twoembed'])
+    assert.equal(reread.config.stream_relay, false)
+    assert.equal(reread.config.stream_timeout, 30)
+    assert.equal(reread.config.stream_fallback, false)
+    assert.equal(reread.config.mpv_ipc, false)
   })
 })

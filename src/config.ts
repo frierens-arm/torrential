@@ -2,7 +2,12 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { PROVIDER_IDS, MODE_IDS } from './constants.js'
+import { STREAM_SOURCE_IDS, normalizeStreamSourceId } from './utils/sources.js'
 import type { SearchMode } from './types.js'
+
+/** Default lane preference: 'auto' | 'torrent' | 'stream'. */
+export const PREFER_IDS = ['auto', 'torrent', 'stream'] as const
+export type PreferLane = (typeof PREFER_IDS)[number]
 
 export interface TorrentialConfig {
   /** 'system' | 'mpv' | 'vlc' | 'iina' | absolute path to a player binary. */
@@ -50,6 +55,18 @@ export interface TorrentialConfig {
   mode: SearchMode
   /** Extra 1337x mirrors/proxies tried FIRST (before the built-in list). */
   x1337_mirrors: string[]
+  /** Default lane when both are available: 'auto' (both), 'torrent' or 'stream'. */
+  prefer: PreferLane
+  /** Stream sources enabled for the stream lane (ids, tried in order). */
+  stream_sources: string[]
+  /** Play header-gated stream candidates through the loopback relay. */
+  stream_relay: boolean
+  /** Seconds before one stream source resolve is abandoned. */
+  stream_timeout: number
+  /** Fall back to the next stream source when one returns nothing. */
+  stream_fallback: boolean
+  /** Playback clock over mpv's JSON IPC (mpv and IINA). */
+  mpv_ipc: boolean
 }
 
 export const DEFAULT_CONFIG: TorrentialConfig = {
@@ -73,7 +90,13 @@ export const DEFAULT_CONFIG: TorrentialConfig = {
   window_secs: 30,
   theme: 'rain',
   mode: 'auto',
-  x1337_mirrors: []
+  x1337_mirrors: [],
+  prefer: 'auto',
+  stream_sources: ['hiyori', 'vidsrc'],
+  stream_relay: true,
+  stream_timeout: 12,
+  stream_fallback: true,
+  mpv_ipc: true
 }
 
 /* ------------------------------------------------------------------ *
@@ -88,6 +111,15 @@ export const DEFAULT_CONFIG: TorrentialConfig = {
 export function normalizeModeName(value: string): SearchMode | null {
   const key = value.trim().toLowerCase()
   return (MODE_IDS as readonly string[]).includes(key) ? (key as SearchMode) : null
+}
+
+/**
+ * Resolve a lane preference ('auto' | 'torrent' | 'stream'), case-insensitive.
+ * Returns null for anything else so loadConfig can warn and fall back to auto.
+ */
+export function normalizePreferName(value: string): PreferLane | null {
+  const key = value.trim().toLowerCase()
+  return (PREFER_IDS as readonly string[]).includes(key) ? (key as PreferLane) : null
 }
 
 /* ------------------------------------------------------------------ *
@@ -138,6 +170,13 @@ function coerceStringArray(value: unknown, field: string, warnings: string[]): s
   if (value === undefined) return undefined
   if (Array.isArray(value) && value.every(v => typeof v === 'string')) return value as string[]
   warnings.push(`config: "${field}" must be an array of strings — ignoring it`)
+  return undefined
+}
+
+function coerceBoolean(value: unknown, field: string, warnings: string[]): boolean | undefined {
+  if (value === undefined) return undefined
+  if (typeof value === 'boolean') return value
+  warnings.push(`config: "${field}" must be true or false — ignoring it`)
   return undefined
 }
 
@@ -268,6 +307,47 @@ export function loadConfig(explicitPath?: string): LoadConfigResult {
 
       config.x1337_mirrors =
         coerceStringArray(parsed.x1337_mirrors, 'x1337_mirrors', warnings) ?? config.x1337_mirrors
+
+      // Lane preference: closed set, validated like mode.
+      const prefer = typeof parsed.prefer === 'string' ? normalizePreferName(parsed.prefer) : null
+      if (prefer !== null) {
+        config.prefer = prefer
+      } else if (parsed.prefer !== undefined) {
+        warnings.push(`config: "prefer" must be one of ${PREFER_IDS.join(', ')} — falling back to "auto"`)
+      }
+
+      // Stream lane sources: aliases accepted (2embed, ani-cli), unknown ids
+      // are reported loudly instead of silently disabling a wanted source.
+      const streamSources = coerceStringArray(parsed.stream_sources, 'stream_sources', warnings)
+      if (streamSources) {
+        const valid: string[] = []
+        for (const raw of streamSources) {
+          const id = normalizeStreamSourceId(raw)
+          if (!id) {
+            warnings.push(
+              `config: unknown stream source "${raw}" — ignoring it (valid: ${STREAM_SOURCE_IDS.join(', ')})`
+            )
+            continue
+          }
+          if (!valid.includes(id)) valid.push(id)
+        }
+        config.stream_sources = valid.length > 0 ? valid : config.stream_sources
+        if (valid.length === 0 && streamSources.length > 0) {
+          warnings.push(
+            `config: "stream_sources" has no valid sources — falling back to defaults (${DEFAULT_CONFIG.stream_sources.join(', ')})`
+          )
+        }
+      }
+
+      const streamTimeout = coerceNumber(parsed.stream_timeout, 'stream_timeout', 3, 120, warnings)
+      if (streamTimeout !== undefined) config.stream_timeout = streamTimeout
+
+      const streamRelay = coerceBoolean(parsed.stream_relay, 'stream_relay', warnings)
+      if (streamRelay !== undefined) config.stream_relay = streamRelay
+      const streamFallback = coerceBoolean(parsed.stream_fallback, 'stream_fallback', warnings)
+      if (streamFallback !== undefined) config.stream_fallback = streamFallback
+      const mpvIpc = coerceBoolean(parsed.mpv_ipc, 'mpv_ipc', warnings)
+      if (mpvIpc !== undefined) config.mpv_ipc = mpvIpc
 
       if (typeof parsed.keep_cache === 'boolean') config.keep_cache = parsed.keep_cache
       else if (parsed.keep_cache !== undefined) warnings.push('config: "keep_cache" must be true or false — ignoring it')
