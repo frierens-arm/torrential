@@ -64,9 +64,14 @@ the **Ink TUI** binds it all into one interactive surface.
 
 | Path | Responsibility |
 |---|---|
-| `src/cli.tsx` | Arg parsing (`--magnet`, `--player`, `--port`, `--sources`, `--mode`, `-k/--keep[=<dir>]`, `--keep-dir`, `--no-player`, `--phone`, `--lan-ip`, `--list-players`, `--doctor`, `--offline`, `--debug[=<path>]`, `--config`, `--keep-cache`, `--clear-cache`, `--turbo/--no-turbo`, `--max-conns`, `--upload-limit`, `--ram-cache`, `--help`, `--version`), config load + CLI overrides, debug-log activation, metadata-cache pruning at boot, `EngineHost` construction (client pre-warm at boot), `--list-players` / `--doctor` utilities, SIGINT → shutdown bridge, EPIPE safety. |
+| `src/cli.tsx` | Arg parsing (`--magnet`, `--player`, `--port`, `--sources`, `--stream-sources`, `--prefer`, `--no-stream-relay`, `--no-stream-fallback`, `--no-mpv-ipc`, `--mode`, `-k/--keep[=<dir>]`, `--keep-dir`, `--no-player`, `--phone`, `--lan-ip`, `--list-players`, `--doctor`, `--offline`, `--debug[=<path>]`, `--config`, `--keep-cache`, `--clear-cache`, `--turbo/--no-turbo`, `--max-conns`, `--upload-limit`, `--ram-cache`, `--help`, `--version`), config load + CLI overrides, debug-log activation, metadata-cache pruning at boot, `EngineHost` construction (client pre-warm at boot), `--list-players` / `--doctor` utilities, SIGINT → shutdown bridge, EPIPE safety. |
 | `src/doctor.ts` | `--doctor`: one plain-text pass over runtime, paths, cache writability, disk space, player detection, port availability, phone-sharing readiness (ranked LAN addresses, alternates, LAN bind test, firewall state) and a live probe of each indexer. Network probes are skipped with `--offline`; the report is safe to paste into a bug report and the command exits non-zero when a hard failure is found. |
-| `src/config.ts` | XDG/Windows paths, JSON load/validate/save with friendly warnings; defaults are materialized on first run. v1.2 speed keys: `turbo`, `max_conns`, `ram_cache_mb`, `upload_limit_kbps`, `head_start_mb`, `tail_prefetch_mb`, `window_secs`. `mode` (`auto` \| `tv` \| `movies`, default `auto`) is validated like `theme` — unknown values warn and fall back to `auto`. Legacy configs load unchanged (missing keys take defaults). |
+| `src/config.ts` | XDG/Windows paths, JSON load/validate/save with friendly warnings; defaults are materialized on first run. v1.2 speed keys: `turbo`, `max_conns`, `ram_cache_mb`, `upload_limit_kbps`, `head_start_mb`, `tail_prefetch_mb`, `window_secs`. `mode` (`auto` \| `tv` \| `movies`, default `auto`) is validated like `theme` — unknown values warn and fall back to `auto`. 2.5 lane keys: `prefer` (`auto` \| `torrent` \| `stream`), `stream_sources`, `stream_relay`, `stream_timeout`, `stream_fallback`, `mpv_ipc`. Legacy configs load unchanged (missing keys take defaults). |
+| `src/streams/*` | Stream-lane contracts and runtime. `types.ts`: `StreamCandidate` (ephemeral — never cached across runs), `StreamResolveInput`, `TitleId`, `StreamSource`. `sources/*.ts`: anime (`hiyori`, `anicli`) and movie/TV (`vidsrc`, `twoembed`, `autoembed`) resolvers behind the `StreamSource` interface, registered by `registerEveryStreamSource()`. `registry.ts`: `resolveStreamLane(input, { sources, timeoutMs, signal })` fans out to the requested sources, enforces a per-source deadline and returns candidates in source order without throwing. `relay.ts`: `StreamRelay` — a loopback-only (`127.0.0.1`) HTTP server. `createSession({ url, headers })` returns `{ token, url, proxy }`: the stable relay URL, upstream header injection, playlist/segment rewriting and a subtitle proxy. Sessions are dropped and the relay closed on teardown; URLs carry per-session tokens and are never logged. |
+| `src/utils/metadata.ts` | Canonical identity: `titleKey`, `identifyTitleCached()` (Cinemeta for movie/series IMDb ids, AniList for anime Mal ids; caches metadata/ID mappings in `state.json` only, never stream URLs), `getCachedTitleId()`, `cleanMovieTitle()`. |
+| `src/utils/mpv-ipc.ts` | Playback clock over JSON IPC: `mpvSocketPath()` (per-run socket path, named pipe on Windows), `mpvIpcOption(player, path)` (`--input-ipc-server` for mpv, `--mpv-input-ipc-server` for IINA, null for VLC/custom/opener), `parseMpvIpcLine()`, `openMpvClock(path)` (position/duration/status events with throttling and bounded retries), plus a VLC HTTP status poller. |
+| `src/utils/health.ts` | Per-source circuit breaker (in-memory): three consecutive failures mark a source `down` for 30 minutes; `success()` clears it; `status()` returns `ok`/`down`/`unknown`; `sort()` puts down sources last. |
+| `src/utils/direct.ts` | Direct-stream pure helpers: `buildDirectPlaybackSpec`/`buildCandidateStats` (anime and lane candidates), `planCandidatePlayback` (relay URL + proxied subtitles vs direct pass-through with Referer), `proxySubtitles`, `applyClockSnapshot` (clock → `StreamStats.positionSecs`/`durationSecs`), `directClockLabel` (position/duration or elapsed only, never a percentage), `canCycleQualityBeforePlayback`, `planStreamRetry` (one retry when `stream_fallback` is on), `torrentFailureLooksDead`. |
 | `src/providers/*` | One module per indexer + `index.ts` aggregator. `runSearch()` accepts one query or a list (SxxExx / 1xx variants), fans every provider across all of them, dedupes cross-query, and shapes each row through `toTvResult()`: episodic rows get show/scope tags, non-episodic rows survive as GENERIC rows (`scope === undefined`) — tagged, not dropped, so the auto/movies modes can use them. `opts.mode` flows to providers: 1337x scrapes its TV category (`/category-search/<q>/TV/1/`) in tv mode and the plain catalogue search (`/search/<q>/1/`) in movies/auto (and as the mirror-compat fallback in tv mode). `ProviderInfo.kind` ('torrent' \| 'api') is the slot a future API-based backend plugs into. |
 | `src/engine/host.ts` | `EngineHost` — owns the session-wide WebTorrent client; constructed at boot so DHT bootstrap + first tracker announces happen before the user picks a result. Reused across streams; destroyed on app exit. |
 | `src/engine/stream.ts` | The streaming pipeline: metadata cache (load/save `.torrent` per info-hash), `client.add` (with `storeCacheSlots` RAM budget; `announce` merge for cached metadata, skipped for private torrents), **TV target resolution** (`StreamTarget`: auto / episode / exact file — `pickEpisodeFile()` matches SxxExx, 1xx and absolute numbering against FILE names; ambiguous multi-file packs flip to `awaitingFile` until `selectFile()` answers from the interactive picker), head-start + tail prefetch (`select(…, 3)` + `critical()`), server bring-up, stats at 4 Hz, teardown via `client.remove(torrent, { destroyStore: false })` so the client (and its warm DHT state) survives. |
@@ -74,7 +79,7 @@ the **Ink TUI** binds it all into one interactive surface.
 | `src/utils/lan.ts` | Pure LAN helpers: `pickLanAddress()` ranks interface IPv4s (192.168 → 172.16 → 10, physical names boosted, docker/utun/vEthernet demoted, loopback/link-local/IPv6 skipped), `isLoopbackAddress()`/`normaliseRemoteAddress()` unwrap `::ffff:` peers, `createShareToken()` makes the 8-char share path. |
 | `src/utils/qr.ts` | Terminal QR rendering (`qrcode-terminal`, smallest EC level, half blocks with no ANSI) plus a per-URL memo so the 4 Hz stats tick never re-encodes. |
 | `src/utils/playback.ts` | `planPlaybackReturn()` — pure post-playback routing. A finished episode lands on the episode grid with the cursor on the next one; an early stop keeps the pre-flight card. |
-| `src/utils/players.ts` | Player detection (memoized per session), launch chain resolution, spawn + graceful kill. Per-player argv: VLC gets `--play-and-exit` (+ `--network-caching=10000` when no user flags), mpv gets buffering defaults (`--cache-secs=90`, `--demuxer-readahead-secs=90`, …) when no user flags, IINA gets `iina-cli --no-stdin --keep-running <url>` (URL positional — unknown `--flags` are forwarded to mpv and break loading, verified against iina-cli's source). User `player_flags` always override the injected defaults. |
+| `src/utils/players.ts` | Player detection (memoized per session), launch chain resolution, spawn + graceful kill. Per-player argv: VLC gets `--play-and-exit` (+ `--network-caching=10000` when no user flags), mpv gets buffering defaults (`--cache-secs=90`, `--demuxer-readahead-secs=90`, …) when no user flags, IINA gets `iina-cli --no-stdin --keep-running <url>` (URL positional — unknown `--flags` are forwarded to mpv and break loading, verified against iina-cli's source). Direct launches add Referer/subtitle/HLS/skip flags (or relay URL with no Referer). The launch chain accepts an optional trailing `ipcSocketPath`; mpv/IINA get the IPC option, others ignore it. User `player_flags` always override the injected defaults. `redactUrlArgs()` replaces every http(s) URL before argv reaches the debug log. |
 | `src/utils/keep.ts` | `--keep` file rescue: collision-safe `rename()` with EXDEV copy+delete fallback. |
 | `src/utils/log.ts` | Opt-in debug logger. Path resolution (`--debug[=<path>]`, `TORRENTIAL_DEBUG`, `TORRENTIAL_LOG`), append-only ISO-timestamped lines, truncation at 2 MB, and a hard "never throw, never touch stdout" contract so a broken path cannot corrupt the TUI or slow a stream tick. |
 | `src/utils/state.ts` | `state.json`: recent-search history (20) and the last-watched episode per series (200 max). Pure, tolerant normalize/push/record helpers plus atomic write-then-rename persistence; corrupt files degrade to an empty state. |
@@ -85,8 +90,8 @@ the **Ink TUI** binds it all into one interactive surface.
 | `src/utils/magnet.ts` | Magnet construction (with tracker list), parsing, `looksLikeTorrentId` for the paste-a-magnet UX. |
 | `src/utils/http.ts` | `fetchText`/`fetchJson` with timeouts, caller cancellation (`signal`), browser-ish UA, friendly network errors, Cloudflare challenge detection and the DoH fallback. |
 | `src/utils/ascii.ts` | Wordmark variants (ANSI Shadow / double-block / Calvin S), spinner + wave frames, gradient math. |
-| `src/ui/*` | Screens (`SearchScreen`, `SeriesScreen`, `SeasonScreen`, `EpisodeScreen`, `DetailScreen`, `FilePickerScreen`, `StreamScreen`), animated components (`Logo`, `Spinner`, `WaveLine`, `ProgressBar`, `TextInput`, `ProviderChips`), hooks (`useTerminalSize`, `useTick`). |
-| `src/ui/hooks/*` | Session logic pulled out of `App.tsx`: `useSearch` (provider aggregator, dedupe, supplemental hunts, status chips, `max_results` cap, search cancellation), `useStreamSession` (engine + player hand-off, phone share state, teardown), `usePreferences` (skin picker, `/theme`, `/mode`, session content mode), `useTerminal` (terminal size + animation clock). Callbacks travel through refs so in-flight searches/streams are never restarted by a re-render. |
+| `src/ui/*` | Screens (`SearchScreen`, `SeriesScreen`, `SeasonScreen`, `EpisodeScreen`, `DetailScreen`, `SourceCardScreen`, `AnimeScreen`, `FilePickerScreen`, `StreamScreen`), animated components (`Logo`, `Spinner`, `WaveLine`, `ProgressBar`, `TextInput`, `ProviderChips`), hooks (`useTerminalSize`, `useTick`). `navigation.ts` holds the route stack plus the pure source-card cursor rules (`normalizeCardCursor`, `moveCardCursor`, `jumpCardLane`, `cardDigitCursor`, `cycleCardStream`, `defaultCardLane`, `fallbackOfferFor`). `results.ts` builds the unified result rows and the card's stream grouping (`groupStreamCandidates`, `enabledStreamSourceIds`, `streamInputForCard`, `streamCandidateRow`, `torrentsForAnimeEpisode`). |
+| `src/ui/hooks/*` | Session logic pulled out of `App.tsx`: `useSearch` (provider aggregator, dedupe, supplemental hunts, status chips, `max_results` cap, search cancellation), `usePlayer` (launch chain, spawn, early-exit detection, mpv/IINA clock connection), `useStreamSession` (torrent engine + direct stream-lane playback, relay session lifecycle, fallback retry, phone share state, teardown), `usePhoneShare` (tokenized LAN share + auto-advance), `usePreferences` (skin picker, `/theme`, `/mode`, session content mode), `useTerminal` (terminal size + animation clock). Callbacks travel through refs so in-flight searches/streams are never restarted by a re-render. |
 | `src/webtorrent.d.ts` | Ambient typings for the exact webtorrent surface used. |
 
 ## Data flows
@@ -174,6 +179,71 @@ Verified against webtorrent v3 (2.8.x has an upstream crash: hex-string
 6. Stats snapshot at 4 Hz (progress, speeds, peers, ETA, plus the turbo
    buffer-ahead estimate) plus event-driven phase changes; a quiet swarm
    (0 peers / no data for 25 s) escalates to a visible `⚠`.
+
+### Two lanes: source card and stream lane
+
+Picking a movie row, an episode row or an anime episode pushes a `sourcecard`
+route (`App.tsx`). The card is one screen with two sections built by
+`results.ts`/`navigation.ts`:
+
+1. **TORRENTS** — `rankCardTorrents()` (seeders first). Shown immediately; the
+   magnet is resolved lazily for 1337x rows.
+2. **STREAMS** — `App.tsx` resolves the canonical identity with
+   `identifyTitleCached()` (Cinemeta or AniList; metadata/ID mapping only, saved
+   in `state.json`), builds a `StreamResolveInput` via `streamInputForCard()`
+   (anime cards need no lookup), and `SourceCardScreen` calls
+   `resolveStreamLane()` with the applicable, non-down sources from
+   `enabledStreamSourceIds()`. Resolving runs in an effect with an
+   `AbortController`; torrents stay usable while it runs. Empty source replies
+   or errors feed `sourceHealth` (`failure`, three in a row → down 30 min);
+   `groupStreamCandidates()` groups by source, dims down sources, sorts them
+   last and assigns the flat indices used by the cursor, `1`–`9` and `q`.
+
+Keys are pure cursor transitions in `navigation.ts`; `SourceCardScreen` maps
+Up/Down/j/k, `t`, `s`, `⏎`, `1`–`9`, `q`, `n`/`p`, `r`, `b`/Esc onto them.
+`defaultCardLane()` implements `prefer` (and, for `auto`, the per-show session
+lane memory kept in a ref in `App.tsx` — not persisted to `state.json`).
+
+**Fallback in place.** The stream route carries the source-card context
+(`StreamRouteInfo.card`). When the stream ends in an error (dead torrent:
+metadata timeout / dead swarm; or a direct stream that failed after its
+one allowed retry), `App.tsx` computes `fallbackOfferFor()` and passes a
+`LaneFallbackOffer` to `StreamScreen`. Pressing its key (`s` for stream, `t`
+for torrent) pops the stream and replaces the card with `autoPlay: lane`, so
+the card mounts and plays the offered lane as soon as it has rows — same title
+or episode, no new search.
+
+**Direct playback.** `handleCardPlayStream()` turns the candidate into a
+canonical row (`streamCandidateRow`) and calls `beginDirectStream()` in
+`useStreamSession`:
+
+- With `stream_relay` on, `useStreamSession` lazily starts one `StreamRelay`
+  per stream, opens a session `{ url, headers }`, and `planCandidatePlayback()`
+  hands the player the relay URL and relayed subtitle URLs (no Referer on the
+  player argv). With `stream_relay` off the candidate URL is passed straight
+  through with its Referer.
+- `usePlayer` builds the direct argv (`resolveDirectLaunchChain`), spawns the
+  player, and — with `mpv_ipc` on and mpv/IINA — opens `openMpvClock()` on the
+  IPC socket the argv names. Position/duration events flow through
+  `applyClockSnapshot()` into `StreamStats.positionSecs`/`durationSecs`;
+  `StreamScreen` shows `directClockLabel()` (position/duration, or elapsed
+  wall-clock time only when there is no clock — never a percentage).
+- A failed candidate (spawn failure, early exit, or a launch/present error)
+  records `sourceHealth.failure()` and asks `planStreamRetry()`: with
+  `stream_fallback` on, the next candidate in the display-ordered queue is
+  tried once; then the error block and the other-lane hint appear.
+- `q` before playback visibly starts (`canCycleQualityBeforePlayback()`)
+  cycles to the next quality candidate; after that `q` stops the stream.
+- On teardown the relay session is dropped and the relay closed. Direct anime
+  episodes save `positionSecs` through the existing `state.json` resume rules
+  (never on failure). Resolved stream URLs live on the in-memory candidate and
+  stats objects only; `state.json` stores the resume point only, and
+  `torrential.log` gets redacted argv (`redactUrlArgs`).
+
+Phone share for direct streams is not wired yet: the existing phone page is
+served by the torrent engine's turbo server, and the loopback relay is
+127.0.0.1-only. A future pass needs an HLS phone page and a LAN-facing proxy
+in `src/engine/turbo-server.ts`; the LAN/token gate stays as it is until then.
 
 ### Phone hand-off
 
@@ -294,7 +364,12 @@ waits for that (press `q` in the TUI to force it earlier).
 file list is expanded in `tools/run-tests.mjs` so Windows works too). It covers
 the TV parser and series index, the classifier vote, RFC 7233 Range parsing,
 playhead selection (hot vs. idle readers), config validation warnings, the
-history/last-watched ledger, metadata-cache pruning and the doctor report.
+history/last-watched ledger, metadata-cache pruning and the doctor report, the
+stream-lane contracts/relay/sources/health, and (2.5) `test/card.test.ts`:
+source card keys and cursor, lane default/memory/fallback offers, relay wiring
+(real loopback `StreamRelay` session and subtitle proxying), clock wiring
+(`applyClockSnapshot`, `directClockLabel`, IPC argv for mpv/IINA/VLC/custom),
+log argv redaction and one-shot stream retry.
 
 Behavioural smokes stay in `tools/`: `smoke-turbo.mjs` (HTTP matrix against
 fake torrents), `classify-smoke.mjs`, `tv-smoke.mjs`, `render-smoke.tsx`,

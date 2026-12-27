@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { log, logError } from './log.js'
 import { buildSkipScriptOpts, type DirectPlaybackSpec } from './direct.js'
+import { mpvIpcOption } from './mpv-ipc.js'
 
 /** A player we found installed on this machine. */
 export interface InstalledPlayer {
@@ -22,6 +23,8 @@ export interface PlayerLaunch {
   detached: boolean
   /** Second the player was asked to start at (mirror switchback), if any. */
   startSecs?: number | null
+  /** mpv/IINA IPC socket the argv asked for (playback clock), when applied. */
+  ipcSocketPath?: string | null
 }
 
 const WINDOWS_EXTS = ['.exe', '.com']
@@ -169,10 +172,12 @@ export function buildPlayerLaunch(
   player: InstalledPlayer,
   url: string,
   flags: string[],
-  startSecs: number | null = null
+  startSecs: number | null = null,
+  ipcSocketPath: string | null = null
 ): PlayerLaunch {
   const args: string[] = []
   let name = player.name
+  const ipcArg = ipcSocketPath ? mpvIpcOption(player, ipcSocketPath) : null
   // Resume offsets are per-player: mpv takes --start=, VLC --start-time= and
   // IINA forwards --mpv-* to mpv. A custom binary and the OS opener get none —
   // guessing an unknown flag could abort the launch entirely.
@@ -193,6 +198,7 @@ export function buildPlayerLaunch(
     // `[lavf] queuing seek to 3.000000`. Buffering tuning for IINA is
     // intentionally left to player_flags.
     if (start !== null) args.push(`--mpv-start=${start}`)
+    if (ipcArg) args.push(ipcArg)
     args.push('--no-stdin', '--keep-running', url, ...flags)
     name = 'IINA'
   } else if (player.name === 'vlc') {
@@ -205,6 +211,7 @@ export function buildPlayerLaunch(
   } else {
     // mpv — plays the HTTP stream directly, honors --cache style flags.
     if (start !== null) args.push(`--start=${start}`)
+    if (ipcArg) args.push(ipcArg)
     args.push(url, ...(flags.length > 0 ? flags : MPV_SMOOTH_DEFAULTS))
   }
   return {
@@ -214,7 +221,8 @@ export function buildPlayerLaunch(
     args,
     detached: false,
     // Only report an offset the argv actually carries (a custom binary gets none).
-    startSecs: player.how === 'custom' ? null : start
+    startSecs: player.how === 'custom' ? null : start,
+    ipcSocketPath: ipcArg ? ipcSocketPath : null
   }
 }
 
@@ -238,7 +246,8 @@ function openerLaunch(opener: PlayerLaunch, url: string): PlayerLaunch {
 function buildMpvDirectArgs(
   spec: DirectPlaybackSpec,
   flags: string[],
-  startSecs: number | null
+  startSecs: number | null,
+  ipcArg: string | null = null
 ): string[] {
   const args: string[] = []
   const start = startSecs !== null && startSecs > 0 ? Math.floor(startSecs) : null
@@ -252,6 +261,7 @@ function buildMpvDirectArgs(
   args.push('--demuxer-lavf-format=hls')
   if (spec.subtitleUrl) args.push(`--sub-file=${spec.subtitleUrl}`)
   args.push(`--force-media-title=${spec.title}`)
+  if (ipcArg) args.push(ipcArg)
   const skipOpts = buildSkipScriptOpts(spec.intro, spec.outro)
   if (skipOpts) args.push(`--script-opts=${skipOpts}`)
   args.push(spec.url, ...(flags.length > 0 ? flags : MPV_SMOOTH_DEFAULTS))
@@ -263,12 +273,14 @@ export function buildDirectPlayerLaunch(
   player: InstalledPlayer,
   spec: DirectPlaybackSpec,
   flags: string[],
-  startSecs: number | null = null
+  startSecs: number | null = null,
+  ipcSocketPath: string | null = null
 ): PlayerLaunch {
   const args: string[] = []
   let name = player.name
   const start = startSecs !== null && startSecs > 0 ? Math.floor(startSecs) : null
   const skipOpts = buildSkipScriptOpts(spec.intro, spec.outro)
+  const ipcArg = ipcSocketPath ? mpvIpcOption(player, ipcSocketPath) : null
   if (player.how === 'custom') {
     name = path.basename(player.command)
     args.push(spec.url, ...flags)
@@ -282,6 +294,7 @@ export function buildDirectPlayerLaunch(
     args.push('--mpv-demuxer-lavf-format=hls')
     if (spec.subtitleUrl) args.push(`--mpv-sub-file=${spec.subtitleUrl}`)
     args.push(`--mpv-force-media-title=${spec.title}`)
+    if (ipcArg) args.push(ipcArg)
     if (skipOpts) args.push(`--mpv-script-opts=${skipOpts}`)
     args.push('--no-stdin', '--keep-running', spec.url, ...flags)
     name = 'IINA'
@@ -294,7 +307,7 @@ export function buildDirectPlayerLaunch(
     args.push(spec.url, ...all)
     name = 'VLC'
   } else {
-    args.push(...buildMpvDirectArgs(spec, flags, startSecs))
+    args.push(...buildMpvDirectArgs(spec, flags, startSecs, ipcArg))
   }
   return {
     name,
@@ -302,7 +315,8 @@ export function buildDirectPlayerLaunch(
     command: player.command,
     args,
     detached: false,
-    startSecs: player.how === 'custom' ? null : start
+    startSecs: player.how === 'custom' ? null : start,
+    ipcSocketPath: ipcArg ? ipcSocketPath : null
   }
 }
 
@@ -318,7 +332,8 @@ export function resolveDirectLaunchChain(
   fallbacks: string[],
   spec: DirectPlaybackSpec,
   flags: string[],
-  startSecs: number | null = null
+  startSecs: number | null = null,
+  ipcSocketPath: string | null = null
 ): { chain: PlayerLaunch[]; note?: string } {
   const installed = cachedInstalledPlayers()
   const byName = new Map(installed.map(p => [p.name, p]))
@@ -328,7 +343,7 @@ export function resolveDirectLaunchChain(
 
   if (pref && pref !== 'system') {
     if (byName.has(pref)) {
-      chain.push(buildDirectPlayerLaunch(byName.get(pref)!, spec, flags, startSecs))
+      chain.push(buildDirectPlayerLaunch(byName.get(pref)!, spec, flags, startSecs, ipcSocketPath))
     } else if (pref.includes('/') || pref.includes('\\')) {
       if (isExecutable(pref)) {
         chain.push(
@@ -336,7 +351,8 @@ export function resolveDirectLaunchChain(
             { name: path.basename(pref), command: pref, how: 'custom' },
             spec,
             flags,
-            startSecs
+            startSecs,
+            ipcSocketPath
           )
         )
       } else {
@@ -350,7 +366,7 @@ export function resolveDirectLaunchChain(
   for (const name of ['mpv', 'vlc', 'iina', ...fallbacks]) {
     const player = byName.get(name)
     if (!player) continue
-    const launch = buildDirectPlayerLaunch(player, spec, flags, startSecs)
+    const launch = buildDirectPlayerLaunch(player, spec, flags, startSecs, ipcSocketPath)
     if (!chain.some(c => c.command === launch.command)) chain.push(launch)
   }
   return { chain, note }
@@ -400,7 +416,8 @@ export function resolveLaunchChain(
   fallbacks: string[],
   url: string,
   flags: string[],
-  startSecs: number | null = null
+  startSecs: number | null = null,
+  ipcSocketPath: string | null = null
 ): { chain: PlayerLaunch[]; note?: string } {
   const installed = cachedInstalledPlayers()
   const byName = new Map(installed.map(p => [p.name, p]))
@@ -416,11 +433,17 @@ export function resolveLaunchChain(
       note = 'no system opener found (xdg-open missing) — falling back to detected players'
     }
   } else if (byName.has(pref)) {
-    chain.push(buildPlayerLaunch(byName.get(pref)!, url, flags, startSecs))
+    chain.push(buildPlayerLaunch(byName.get(pref)!, url, flags, startSecs, ipcSocketPath))
   } else if (pref.includes('/') || pref.includes('\\')) {
     if (isExecutable(pref)) {
       chain.push(
-        buildPlayerLaunch({ name: path.basename(pref), command: pref, how: 'custom' }, url, flags, startSecs)
+        buildPlayerLaunch(
+          { name: path.basename(pref), command: pref, how: 'custom' },
+          url,
+          flags,
+          startSecs,
+          ipcSocketPath
+        )
       )
     } else {
       note = `configured player "${pref}" does not exist — falling back`
@@ -432,7 +455,7 @@ export function resolveLaunchChain(
   for (const fb of fallbacks) {
     const player = byName.get(fb)
     if (player) {
-      const launch = buildPlayerLaunch(player, url, flags, startSecs)
+      const launch = buildPlayerLaunch(player, url, flags, startSecs, ipcSocketPath)
       if (!chain.some(c => c.command === launch.command)) chain.push(launch)
     }
   }
@@ -443,6 +466,14 @@ export interface SpawnResult {
   child: ChildProcess | null
   launch: PlayerLaunch | null
   error: string | null
+}
+
+/**
+ * Debug-log argv: resolved stream URLs carry CDN tokens and relay URLs carry
+ * session tokens, so every http(s) URL is replaced before it reaches the log.
+ */
+export function redactUrlArgs(args: readonly string[]): string[] {
+  return args.map(arg => arg.replace(/https?:\/\/[^\s"']+/gi, '<url>'))
 }
 
 /**
@@ -464,7 +495,7 @@ export function trySpawnPlayer(chain: PlayerLaunch[]): Promise<SpawnResult> {
       log('player:spawn', {
         name: launch.name,
         command: launch.command,
-        args: launch.args,
+        args: redactUrlArgs(launch.args),
         detached: launch.detached
       })
       try {
