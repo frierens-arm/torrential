@@ -1,8 +1,10 @@
-import { useMemo } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Box, Text } from 'ink'
 import { useInput } from 'ink'
-import type { StreamStats } from '../../types.js'
+import type { StreamStats, StreamSubtitle } from '../../types.js'
 import { THEME } from '../../constants.js'
+import { canCycleQualityBeforePlayback, directClockLabel } from '../../utils/direct.js'
+import type { LaneFallbackOffer } from '../navigation.js'
 import { formatBytes, formatEta, formatSpeed, oneLine, truncateStart } from '../../utils/format.js'
 import { pad2 } from '../../utils/tv.js'
 import { Breadcrumb } from '../components/Chrome.js'
@@ -21,6 +23,23 @@ export interface PlayerInfo {
   note?: string
 }
 
+/** Direct-stream candidate details shown on the stream screen. */
+export interface DirectCandidateView {
+  label: string
+  sourceId: string
+  quality?: string
+  language?: string
+  subtitles: StreamSubtitle[]
+  /** 0-based index in the candidate queue (quality/fallback order). */
+  index: number
+  /** Size of the candidate queue. */
+  total: number
+  /** True when playback goes through the loopback relay. */
+  relayed: boolean
+  /** Upstream URL — shown on screen for --no-player only, never logged. */
+  url?: string
+}
+
 export interface StreamScreenProps {
   crumbs?: string[]
   stats: StreamStats | null
@@ -35,6 +54,15 @@ export interface StreamScreenProps {
   /** Set when --keep is active: the file is moved here on teardown. */
   keepDir?: string | null
   onStop: () => void
+  /** Direct-stream candidate view (source label, quality, subtitles, relay). */
+  directCandidate?: DirectCandidateView | null
+  /** ms timestamp the direct player launched (wall-clock elapsed fallback). */
+  startedAt?: number | null
+  /** Offer the other lane after a failure (auto; key s or t). */
+  fallback?: LaneFallbackOffer | null
+  onFallback?: () => void
+  /** Cycle to the next quality candidate before playback starts (q). */
+  onCycleQuality?: () => void
 }
 
 /** Below this width the QR would wrap and stop scanning — show the URL only. */
@@ -64,9 +92,33 @@ export function StreamScreen({
   onCycleAddress,
   keepCache,
   keepDir,
-  onStop
+  onStop,
+  directCandidate,
+  startedAt,
+  fallback,
+  onFallback,
+  onCycleQuality
 }: StreamScreenProps): React.ReactElement {
   const { width } = useTerminalSize()
+  const [nowTick, setNowTick] = useState(() => Date.now())
+  const directStats = stats?.backend === 'api' && stats.direct ? stats : null
+  const ticking = startedAt != null && directStats !== null && directStats.positionSecs === null
+  useEffect(() => {
+    if (!ticking) return
+    setNowTick(Date.now())
+    const id = setInterval(() => setNowTick(Date.now()), 1000)
+    return () => clearInterval(id)
+  }, [ticking, startedAt])
+  const elapsedSecs = startedAt != null ? Math.max(0, Math.floor((nowTick - startedAt) / 1000)) : null
+  const canCycleQuality =
+    directStats !== null &&
+    typeof onCycleQuality === 'function' &&
+    canCycleQualityBeforePlayback({
+      candidateCount: directCandidate?.total ?? 1,
+      phase: directStats.phase,
+      positionSecs: directStats.positionSecs,
+      elapsedSecs
+    })
   const qrLines = useMemo(() => (phone.url ? renderQr(phone.url) : []), [phone.url])
   // Memoized inside utils/remux, so this is a one-time filesystem probe.
   const canRemux = useMemo(() => findFfmpeg() !== null, [])
@@ -77,7 +129,22 @@ export function StreamScreen({
     qrWidth(qrLines) < width - 4
 
   useInput((input, key) => {
-    if (input === 'q' || input === 'b' || key.escape) onStop()
+    // The other lane is offered in place after a failure: s (stream) or t (torrent).
+    if (fallback && input === fallback.key) {
+      onFallback?.()
+      return
+    }
+    if (input === 'q') {
+      // Before playback starts on a direct stream, q cycles quality. Once the
+      // player runs (or on a torrent stream) q stops the stream as before.
+      if (canCycleQuality && onCycleQuality) onCycleQuality()
+      else onStop()
+      return
+    }
+    if (input === 'b' || key.escape) {
+      onStop()
+      return
+    }
     // Phone sharing is a torrent-engine feature; direct streams have no local
     // endpoint to hand to the phone.
     if (stats?.backend === 'api') return
@@ -99,10 +166,27 @@ export function StreamScreen({
     )
   }
 
-  /* ── direct (anime) stream: no torrent numbers, no fake progress ── */
+  /* ── direct stream (movie / episode / anime): no torrent numbers, no fake progress ── */
   if (stats.backend === 'api' && stats.direct) {
     const d = stats.direct
     const isError = stats.phase === 'error'
+    const view = directCandidate ?? null
+    const subtitleTracks = view?.subtitles ?? d.subtitles ?? []
+    const subtitleText =
+      subtitleTracks.length === 0
+        ? 'none'
+        : subtitleTracks
+            .slice(0, 3)
+            .map(track => `${track.label}${track.default ? ' ✓' : ''}`)
+            .join(', ') + (subtitleTracks.length > 3 ? ` +${subtitleTracks.length - 3}` : '')
+    const quality = view?.quality ?? '—'
+    const audioLabel = view?.language ?? d.audio
+    const sourceLabel = view?.label ?? d.provider
+    const clockLine = directClockLabel({
+      positionSecs: stats.positionSecs,
+      durationSecs: stats.durationSecs ?? null,
+      elapsedSecs
+    })
     return (
       <Box flexDirection="column" paddingTop={1} paddingLeft={2} width={width}>
         <Breadcrumb parts={crumbs ?? ['search', 'stream']} />
@@ -114,28 +198,60 @@ export function StreamScreen({
           <Text bold color="#ffffff">
             {d.title}
           </Text>
+          {d.episode > 0 && <Text dimColor> · </Text>}
+          {d.episode > 0 && <Text color={THEME.cyan}>E{pad2(d.episode)}</Text>}
+          {d.episodeTitle ? <Text dimColor> "{oneLine(d.episodeTitle, 46)}"</Text> : null}
         </Box>
-        <Box marginTop={1}>
+        <Box flexDirection="column" marginTop={1}>
           <Text>
-            episode <Text color={THEME.cyan}>E{pad2(d.episode)}</Text>
-            {d.episodeTitle ? <Text dimColor> "{oneLine(d.episodeTitle, 46)}"</Text> : null}
+            <Text dimColor>source </Text>
+            <Text color={THEME.pink}>{oneLine(sourceLabel, 48)}</Text>
+            <Text dimColor> · quality </Text>
+            <Text color={THEME.indigo}>{quality}</Text>
             <Text dimColor> · audio </Text>
-            <Text color={THEME.cyan}>{d.audio}</Text>
-            <Text dimColor> · source </Text>
-            <Text color={THEME.pink}>{d.provider}</Text>
+            <Text color={THEME.cyan}>{audioLabel}</Text>
+            {view && view.total > 1 ? (
+              <Text dimColor>
+                {' '}
+                · candidate {view.index + 1}/{view.total}
+              </Text>
+            ) : null}
           </Text>
-        </Box>
-        <Box marginTop={1}>
           <Text>
-            <Text color={THEME.cyan}>direct stream</Text>
-            <Text dimColor> · HLS</Text>
-            <Text dimColor> · {d.subtitles.length} subtitle track{d.subtitles.length === 1 ? '' : 's'}</Text>
+            <Text dimColor>subtitles </Text>
+            <Text color={THEME.violet}>{subtitleText}</Text>
+          </Text>
+          <Text>
+            {view?.relayed ? (
+              <Text color={THEME.green}>via loopback relay — headers stay on this machine</Text>
+            ) : d.referer ? (
+              <Text color={THEME.yellow}>direct pass-through — Referer sent by the player</Text>
+            ) : (
+              <Text dimColor>direct pass-through</Text>
+            )}
           </Text>
         </Box>
-        {d.referer && (
+        {clockLine && (
+          <Box marginTop={1}>
+            <Text color={THEME.cyan}>{clockLine}</Text>
+            <Text dimColor>
+              {stats.positionSecs !== null
+                ? ' · from the mpv/IINA playback clock'
+                : ' · no playback clock — elapsed time only, no percentage'}
+            </Text>
+          </Box>
+        )}
+        {d.referer && !view?.relayed && (
           <Box>
             <Text dimColor color={THEME.subtle}>
               referer: {d.referer} (sent to the playlist, segments and subtitles)
+            </Text>
+          </Box>
+        )}
+        {player?.label.includes('--no-player') && view?.url && (
+          <Box>
+            <Text dimColor color={THEME.subtle} wrap="truncate-end">
+              stream URL: {view.url}
             </Text>
           </Box>
         )}
@@ -154,18 +270,50 @@ export function StreamScreen({
           </Box>
         )}
         {isError && (
+          <Box
+            flexDirection="column"
+            marginTop={1}
+            borderStyle="round"
+            borderColor={THEME.red}
+            paddingX={1}
+            width={Math.min(width - 6, 60)}
+          >
+            <Text color={THEME.red} bold wrap="truncate-end">
+              ✗ {oneLine(stats.error ?? 'direct stream failed')}
+            </Text>
+            <Text dimColor wrap="truncate-end">
+              {oneLine(stats.errorHint ?? 'the other lane is one key away', 140)}
+            </Text>
+          </Box>
+        )}
+        {fallback && (
           <Box marginTop={1}>
-            <Text color={THEME.red}>✗ {oneLine(stats.error ?? 'direct stream failed')}</Text>
+            <Text color={THEME.yellow}>↔ {fallback.hint}</Text>
           </Box>
         )}
         <Box marginTop={1}>
           <Text dimColor>
-            when the player closes, the next episode is offered · phone share is for torrent streams only
+            when the player closes the stream ends · phone share for direct streams is not available yet
           </Text>
         </Box>
         <Box marginTop={1}>
           <Text dimColor>
-            <Text color={THEME.violet}>q</Text> stop and go back · <Text color={THEME.violet}>ctrl+c</Text> quit
+            {canCycleQuality ? (
+              <>
+                <Text color={THEME.violet}>q</Text> next quality (before playback) ·{' '}
+              </>
+            ) : (
+              <>
+                <Text color={THEME.violet}>q</Text> stop and go back ·{' '}
+              </>
+            )}
+            {fallback ? (
+              <>
+                <Text color={THEME.violet}>{fallback.key}</Text>{' '}
+                {fallback.lane === 'stream' ? 'try a stream' : 'try a torrent'} ·{' '}
+              </>
+            ) : null}
+            <Text color={THEME.violet}>ctrl+c</Text> quit
           </Text>
         </Box>
       </Box>
@@ -414,6 +562,7 @@ export function StreamScreen({
           <Text dimColor color={THEME.subtle}>
             press q to go back and pick another torrent for this episode
           </Text>
+          {fallback && <Text color={THEME.yellow}>↔ {fallback.hint}</Text>}
         </Box>
       )}
 

@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useReducer, useState } from 'react'
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { useInput } from 'ink'
-import type { SearchResult, StreamTarget } from '../types.js'
+import type { Lane, SearchResult, StreamCandidate, StreamTarget, TitleId } from '../types.js'
 import type { TorrentialConfig } from '../config.js'
 import type { EngineHost } from '../engine/host.js'
 import { parseSlashCommand } from '../utils/commands.js'
@@ -26,14 +26,16 @@ import {
   recordProgress,
   recordWatched,
   saveState,
+  getCachedTitleId,
   type SessionState
 } from '../utils/state.js'
-import { resumeOffer } from '../utils/resume.js'
+import { identifyTitleCached, titleKey } from '../utils/metadata.js'
+import { animeTitleId } from '../utils/anime-sources.js'
+import { resumeOffer, type ResumeOffer } from '../utils/resume.js'
 import { planPlaybackReturn } from '../utils/playback.js'
 import {
   cachedAnimeEpisodes,
   nextAnimeEpisodeNumber,
-  resolveAnimeStream,
   type AnimeEpisodeEntry
 } from '../utils/hiyori.js'
 import { oneLine } from '../utils/format.js'
@@ -44,7 +46,8 @@ import { EpisodeScreen } from './screens/EpisodeScreen.js'
 import { DetailScreen } from './screens/DetailScreen.js'
 import { AnimeScreen } from './screens/AnimeScreen.js'
 import { FilePickerScreen } from './screens/FilePickerScreen.js'
-import { StreamScreen } from './screens/StreamScreen.js'
+import { StreamScreen, type DirectCandidateView } from './screens/StreamScreen.js'
+import { SourceCardScreen } from './screens/SourceCardScreen.js'
 import { useSearch } from './hooks/useSearch.js'
 import {
   useStreamSession,
@@ -54,15 +57,25 @@ import {
   type TorrentStreamContext
 } from './hooks/useStreamSession.js'
 import { usePreferences } from './hooks/usePreferences.js'
-import { buildResultRows } from './results.js'
+import {
+  buildResultRows,
+  streamCandidateRow,
+  streamInputForCard,
+  torrentsForAnimeEpisode
+} from './results.js'
 import {
   INITIAL_NAV,
   currentRoute,
   navReducer,
+  defaultCardLane,
+  fallbackOfferFor,
+  laneMemoryKey,
   type AnimeRoute,
+  type CardCursor,
   type DetailRoute,
   type NavState,
   type Route,
+  type SourceCardContext,
   type StreamRouteInfo
 } from './navigation.js'
 
@@ -111,6 +124,37 @@ function startNav(initialQuery: string): NavState {
   return INITIAL_NAV
 }
 
+/** Synthetic series row so metadata lookup works even without a torrent row. */
+function syntheticSeriesRow(series: SeriesData): SearchResult {
+  return {
+    id: `series:${series.key}`,
+    provider: 'torrential',
+    title: series.show,
+    show: series.show,
+    scope: { kind: 'pack', seasons: [] },
+    scopeLabel: 'series',
+    seeders: 0,
+    leechers: 0,
+    sizeBytes: 0,
+    quality: {},
+    media: { kind: 'season-pack', confidence: 1 }
+  }
+}
+
+function cardContextLabel(ctx: SourceCardContext): string {
+  if (ctx.kind === 'anime') return `${ctx.title} · E${pad2(ctx.episode)}`
+  if (ctx.kind === 'movie') return ctx.title
+  if (ctx.kind === 'pack') return `${ctx.title} · pack`
+  return ctx.title
+}
+
+/** Stable key for the card's metadata lookup (null = no lookup needed). */
+function cardIdentityKeyOf(ctx: SourceCardContext): string | null {
+  if (ctx.kind === 'anime') return null
+  if (ctx.kind === 'movie') return `movie:${ctx.resultId}`
+  return `series:${ctx.seriesKey}`
+}
+
 export interface AppProps {
   config: TorrentialConfig
   /** The pre-warmed shared WebTorrent client owner (lives for the session). */
@@ -153,6 +197,16 @@ export function App({
   const [query, setQuery] = useState(initialQuery)
   const [searchSeq, setSearchSeq] = useState(0)
   const [sessionState, setSessionState] = useState<SessionState>(() => loadState())
+  const sessionStateRef = useRef(sessionState)
+  sessionStateRef.current = sessionState
+
+  /**
+   * Lane memory per show — session state (not persisted to state.json, which
+   * keeps its existing format). `prefer` still decides the default; 'auto'
+   * reuses the lane the user last picked for this show.
+   */
+  const laneMemoryRef = useRef<Record<string, Lane>>({})
+  const [cardTitle, setCardTitle] = useState<{ key: string; id: TitleId | null; done: boolean } | null>(null)
 
   const prefs = usePreferences(config.mode, configFile)
   const mode = prefs.mode
@@ -230,6 +284,144 @@ export function App({
     return { torrents, index, contextLabel, target, resume, series }
   }, [route, movieRows, seriesIndex, sessionState.watched])
 
+  /** Torrent rows for one source card context (used by the card and fallback). */
+  const torrentsForCard = useCallback(
+    (ctx: SourceCardContext): SearchResult[] => {
+      if (ctx.kind === 'movie') return movieRows
+      if (ctx.kind === 'anime') {
+        return torrentsForAnimeEpisode(allResults, { title: ctx.title, episode: ctx.episode })
+      }
+      const series = seriesIndex.get(ctx.seriesKey)
+      if (!series) return []
+      if (ctx.kind === 'pack') return packsForSeason(series, ctx.ref)
+      const bucket =
+        ctx.ref.kind === 'season'
+          ? (series.seasons.get(ctx.ref.season) ?? null)
+          : ctx.ref.kind === 'unsorted'
+            ? series.unsorted
+            : null
+      return bucket ? torrentsForEpisode(bucket, ctx.episode) : []
+    },
+    [movieRows, allResults, seriesIndex]
+  )
+
+  /* ------------------------------------------------------------------ *
+   * Source card view (torrents + identity + stream resolve input)
+   * ------------------------------------------------------------------ */
+
+  const cardView = useMemo(() => {
+    if (route.kind !== 'sourcecard') return null
+    const ctx = route.ctx
+    const torrents = torrentsForCard(ctx)
+    if (ctx.kind === 'movie') {
+      const picked = movieRows.find(r => r.id === ctx.resultId) ?? movieRows[0] ?? null
+      const index = picked ? Math.max(0, movieRows.findIndex(r => r.id === picked.id)) : 0
+      return {
+        ctx,
+        contextLabel: movieContext(picked ?? undefined),
+        torrents,
+        target: { kind: 'auto' } as StreamTarget,
+        representative: picked,
+        defaultTorrentIndex: index
+      }
+    }
+    if (ctx.kind === 'anime') {
+      return {
+        ctx,
+        contextLabel: `anime · E${pad2(ctx.episode)}`,
+        torrents,
+        target: { kind: 'episode', season: null, episode: ctx.episode } as StreamTarget,
+        representative: null,
+        defaultTorrentIndex: 0
+      }
+    }
+    const series = seriesIndex.get(ctx.seriesKey) ?? null
+    if (!series) {
+      return {
+        ctx,
+        contextLabel: ctx.title,
+        torrents,
+        target: { kind: 'auto' } as StreamTarget,
+        representative: null,
+        defaultTorrentIndex: 0
+      }
+    }
+    const contextLabel =
+      ctx.kind === 'pack'
+        ? `${series.show} · ${seasonLabel(ctx.ref, series)}`
+        : ctx.ref.kind === 'season'
+          ? `${series.show} · S${pad2(ctx.ref.season)}E${pad2(ctx.episode)}`
+          : `${series.show} · E${pad2(ctx.episode)}`
+    const target: StreamTarget =
+      ctx.kind === 'pack'
+        ? { kind: 'auto' }
+        : {
+            kind: 'episode',
+            season: ctx.ref.kind === 'season' ? ctx.ref.season : null,
+            episode: ctx.episode
+          }
+    const representative = torrents[0] ?? syntheticSeriesRow(series)
+    return { ctx, contextLabel, torrents, target, representative, defaultTorrentIndex: 0 }
+  }, [route, torrentsForCard, movieRows, seriesIndex])
+
+  const cardIdentityKey = cardView ? cardIdentityKeyOf(cardView.ctx) : null
+
+  /* Title identity for the card (Cinemeta via state.titles cache). */
+  useEffect(() => {
+    if (!cardView || cardIdentityKey === null) {
+      setCardTitle(null)
+      return
+    }
+    const rep = cardView.representative
+    if (!rep) {
+      setCardTitle({ key: cardIdentityKey, id: null, done: true })
+      return
+    }
+    const key = titleKey(rep)
+    const cached = getCachedTitleId(sessionStateRef.current, key)
+    if (cached) {
+      setCardTitle({ key: cardIdentityKey, id: cached, done: true })
+      return
+    }
+    let cancelled = false
+    setCardTitle({ key: cardIdentityKey, id: null, done: false })
+    const timeoutMs = Math.min(8_000, Math.max(3_000, config.stream_timeout * 1000))
+    void identifyTitleCached(rep, sessionStateRef.current, { timeoutMs })
+      .then(result => {
+        if (cancelled) return
+        setCardTitle({ key: cardIdentityKey, id: result.id, done: true })
+        if (result.state !== sessionStateRef.current) {
+          sessionStateRef.current = result.state
+          saveState(result.state)
+          setSessionState(result.state)
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setCardTitle({ key: cardIdentityKey, id: null, done: true })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [cardIdentityKey, cardView])
+
+  const cardTitleState = cardTitle && cardTitle.key === cardIdentityKey ? cardTitle : null
+  const cardTitleId: TitleId | null =
+    cardView?.ctx.kind === 'anime'
+      ? animeTitleId({
+          anilistId: cardView.ctx.anilistId,
+          malId: cardView.ctx.malId,
+          title: cardView.ctx.title,
+          year: cardView.ctx.year
+        })
+      : (cardTitleState?.id ?? null)
+  const cardIdentifying =
+    cardView !== null &&
+    cardView.ctx.kind !== 'anime' &&
+    cardView.ctx.kind !== 'pack' &&
+    cardView.representative !== null &&
+    !(cardTitleState?.done ?? false)
+  const cardStreamInput = cardView ? streamInputForCard(cardView.ctx, cardTitleId) : null
+
   /* ------------------------------------------------------------------ *
    * Stream session: torrent engine or direct HLS, one player path
    * ------------------------------------------------------------------ */
@@ -270,6 +462,14 @@ export function App({
 
   const handleBegin = useCallback(
     (info: StreamStartInfo): void => {
+      // Carry the source-card context into the stream route so a failure can
+      // offer the other lane in place (same title/episode, no new search).
+      const card =
+        route.kind === 'sourcecard'
+          ? route.ctx
+          : route.kind === 'stream'
+            ? route.info.card
+            : undefined
       const streamRoute: Route = {
         kind: 'stream',
         info:
@@ -279,9 +479,10 @@ export function App({
                 target: info.target,
                 seriesKey: info.context?.seriesKey,
                 season: info.context?.season ?? null,
-                episode: info.context?.episode ?? null
+                episode: info.context?.episode ?? null,
+                ...(card ? { card } : {})
               }
-            : { mode: 'direct', row: info.row }
+            : { mode: 'direct', row: info.row, ...(card ? { card } : {}) }
       }
       dispatch({ type: route.kind === 'stream' ? 'replace' : 'push', route: streamRoute })
       if (info.kind === 'torrent' && info.context?.seriesKey && info.context.episode != null) {
@@ -298,7 +499,7 @@ export function App({
         setSessionState(prev => recordWatched(prev, key, { season: null, episode: ep }))
       }
     },
-    [route.kind]
+    [route]
   )
 
   const handleTeardown = useCallback(
@@ -369,14 +570,23 @@ export function App({
       }
 
       // ── direct stream ended ──
+      // A failed stream returns to the card without saving a resume point or
+      // jumping to the next episode.
+      if (result.failed) {
+        dispatch({ type: 'pop' })
+        return
+      }
       const row = result.row
       const anilistId = row.anilistId
       if (anilistId !== undefined && row.episodeNumber !== undefined) {
         const key = animeKey(anilistId)
-        if (result.elapsedSecs >= 1) {
-          const duration = row.episodeDurationSecs ?? null
-          const positionSecs =
-            duration !== null ? Math.min(result.elapsedSecs, duration) : result.elapsedSecs
+        const rawPosition =
+          result.positionSecs !== null && result.positionSecs !== undefined
+            ? result.positionSecs
+            : result.elapsedSecs
+        if (rawPosition >= 1) {
+          const duration = result.durationSecs ?? row.episodeDurationSecs ?? null
+          const positionSecs = duration !== null ? Math.min(rawPosition, duration) : rawPosition
           const nextState = recordProgress(sessionState, key, {
             season: null,
             episode: row.episodeNumber,
@@ -447,6 +657,8 @@ export function App({
     cyclePhoneAddress,
     keepNote,
     clearKeepNote,
+    direct,
+    cycleQuality,
     beginStream,
     beginDirectStream,
     teardownStream,
@@ -458,6 +670,41 @@ export function App({
   useEffect(() => {
     saveState(sessionState)
   }, [sessionState])
+
+  /* ------------------------------------------------------------------ *
+   * Lane fallback (failed torrent → stream, failed stream → torrent)
+   * ------------------------------------------------------------------ */
+
+  const fallback = useMemo(() => {
+    if (route.kind !== 'stream' || stats?.phase !== 'error') return null
+    const card = route.info.card
+    if (!card) return null
+    if (route.info.mode === 'torrent') {
+      const otherAvailable = card.kind !== 'pack' && config.stream_sources.length > 0
+      return fallbackOfferFor({ failed: 'torrent', card, otherAvailable })
+    }
+    const otherAvailable = torrentsForCard(card).length > 0
+    return fallbackOfferFor({ failed: 'stream', card, otherAvailable })
+  }, [route, stats?.phase, config.stream_sources.length, torrentsForCard])
+
+  const handleFallback = useCallback((): void => {
+    if (route.kind !== 'stream' || !fallback) return
+    const card = route.info.card
+    if (!card) return
+    dispatch({ type: 'pop' })
+    dispatch({
+      type: 'replace',
+      route: {
+        kind: 'sourcecard',
+        ctx: card,
+        lane: fallback.lane,
+        torrentIndex: 0,
+        streamIndex: 0,
+        note: null,
+        autoPlay: fallback.lane
+      }
+    })
+  }, [route, fallback])
 
   /* ------------------------------------------------------------------ *
    * Navigation handlers
@@ -540,12 +787,19 @@ export function App({
         return
       }
       const index = Math.max(0, movieRows.findIndex(r => r.id === row.result.id))
+      const ctx: SourceCardContext = { kind: 'movie', resultId: row.result.id, title: row.result.title }
+      const lane = defaultCardLane({
+        prefer: config.prefer,
+        remembered: laneMemoryRef.current[laneMemoryKey(ctx)],
+        hasTorrents: movieRows.length > 0,
+        streamsAvailable: config.stream_sources.length > 0
+      })
       dispatch({
         type: 'push',
-        route: { kind: 'detail', source: 'movie', index }
+        route: { kind: 'sourcecard', ctx, lane, torrentIndex: index, streamIndex: 0 }
       })
     },
-    [movieRows, sessionState]
+    [movieRows, sessionState, config.prefer, config.stream_sources.length]
   )
 
   const pickSeason = useCallback(
@@ -578,16 +832,22 @@ export function App({
       if (route.kind !== 'episodes') return
       const series = seriesIndex.get(route.seriesKey)
       if (!series) return
+      const ctx: SourceCardContext = {
+        kind: 'episode',
+        seriesKey: series.key,
+        ref: route.ref,
+        episode: row.episode,
+        title: series.show
+      }
+      const lane = defaultCardLane({
+        prefer: config.prefer,
+        remembered: laneMemoryRef.current[laneMemoryKey(ctx)],
+        hasTorrents: row.torrents.length + row.ranges.length > 0,
+        streamsAvailable: config.stream_sources.length > 0
+      })
       dispatch({
         type: 'push',
-        route: {
-          kind: 'detail',
-          source: 'series',
-          seriesKey: series.key,
-          ref: route.ref,
-          episode: row.episode,
-          index: 0
-        }
+        route: { kind: 'sourcecard', ctx, lane, torrentIndex: 0, streamIndex: 0 }
       })
       const season = route.ref.kind === 'season' ? route.ref.season : null
       const torrents = row.torrents.length + row.ranges.length
@@ -601,7 +861,7 @@ export function App({
         )
       }
     },
-    [route, seriesIndex, hunt]
+    [route, seriesIndex, hunt, config.prefer, config.stream_sources.length]
   )
 
   const pickPack = useCallback(
@@ -611,19 +871,24 @@ export function App({
       if (!series) return
       const packs = packsForSeason(series, route.ref)
       const index = Math.max(0, packs.findIndex(p => p.id === pack.id))
+      const ctx: SourceCardContext = {
+        kind: 'pack',
+        seriesKey: series.key,
+        ref: route.ref,
+        title: series.show
+      }
+      const lane = defaultCardLane({
+        prefer: config.prefer,
+        remembered: laneMemoryRef.current[laneMemoryKey(ctx)],
+        hasTorrents: packs.length > 0,
+        streamsAvailable: false
+      })
       dispatch({
         type: 'push',
-        route: {
-          kind: 'detail',
-          source: 'series',
-          seriesKey: series.key,
-          ref: route.ref,
-          episode: null,
-          index
-        }
+        route: { kind: 'sourcecard', ctx, lane, torrentIndex: index, streamIndex: 0 }
       })
     },
-    [route, seriesIndex]
+    [route, seriesIndex, config.prefer]
   )
 
   const streamResult = useCallback(
@@ -646,37 +911,105 @@ export function App({
     [route, beginStream]
   )
 
+  /* Source card handlers: remember the lane per show (session memory). */
+  const handleCardCursor = useCallback((cursor: CardCursor): void => {
+    dispatch({ type: 'cardCursor', cursor })
+  }, [])
+
+  const handleCardNote = useCallback((text: string | null): void => {
+    dispatch({ type: 'cardNote', text })
+  }, [])
+
+  const handleCardPlayTorrent = useCallback(
+    (result: SearchResult, magnet: string, startAtSecs: number | null): void => {
+      if (route.kind !== 'sourcecard' || !cardView) return
+      laneMemoryRef.current[laneMemoryKey(cardView.ctx)] = 'torrent'
+      const ctx = cardView.ctx
+      let context: TorrentStreamContext | undefined
+      if (ctx.kind === 'episode' || ctx.kind === 'pack') {
+        context = {
+          seriesKey: ctx.seriesKey,
+          season: ctx.ref.kind === 'season' ? ctx.ref.season : null,
+          episode: ctx.kind === 'episode' ? ctx.episode : null
+        }
+      }
+      beginStream(result.magnet ?? magnet, cardView.target, startAtSecs, context)
+    },
+    [route, cardView, beginStream]
+  )
+
+  const handleCardPlayStream = useCallback(
+    (candidate: StreamCandidate, queue: readonly StreamCandidate[]): void => {
+      if (route.kind !== 'sourcecard' || !cardView) return
+      const ctx = cardView.ctx
+      if (ctx.kind === 'pack') return
+      laneMemoryRef.current[laneMemoryKey(ctx)] = 'stream'
+      const row = streamCandidateRow(ctx, candidate)
+      let startAtSecs: number | null = null
+      if (ctx.kind === 'anime') {
+        const key = animeKey(ctx.anilistId)
+        const watched = sessionState.watched[key]
+        if (watched && watched.episode === ctx.episode) {
+          const offer = resumeOffer(watched, key)
+          if (offer) startAtSecs = offer.positionSecs
+        }
+      }
+      beginDirectStream({ row, candidate, queue, startAtSecs })
+    },
+    [route, cardView, sessionState.watched, beginDirectStream]
+  )
+
+  const resumeForCardTorrent = useCallback(
+    (result: SearchResult): ResumeOffer | null => {
+      if (!cardView) return null
+      const ctx = cardView.ctx
+      if (ctx.kind !== 'episode') return null
+      const entry = sessionState.watched[ctx.seriesKey]
+      if (!entry) return null
+      const season = ctx.ref.kind === 'season' ? ctx.ref.season : null
+      if (entry.episode !== ctx.episode || entry.season !== season) return null
+      return resumeOffer(entry, result.title)
+    },
+    [cardView, sessionState.watched]
+  )
+
   const pickAnime = useCallback(
-    async (
-      anime: AnimeRoute,
-      entry: AnimeEpisodeEntry,
-      provider: string,
-      startAtSecs: number | null
-    ): Promise<void> => {
-      dispatch({ type: 'setBusy', busy: true })
-      dispatch({ type: 'setNote', text: null })
-      const row = await resolveAnimeStream({
+    (anime: AnimeRoute, entry: AnimeEpisodeEntry, provider: string): void => {
+      const mappings = cachedAnimeEpisodes(anime.anilistId)?.mappings
+      const malId =
+        typeof mappings?.malId === 'number' && Number.isFinite(mappings.malId) && mappings.malId > 0
+          ? Math.trunc(mappings.malId)
+          : undefined
+      const chosen = entry.providers.find(p => p.provider === provider) ?? entry.providers[0]
+      const ctx: SourceCardContext = {
+        kind: 'anime',
         anilistId: anime.anilistId,
+        ...(malId !== undefined ? { malId } : {}),
         title: anime.title,
         episode: entry.number,
-        episodeTitle: entry.title,
         audio,
-        provider,
-        timeoutMs: config.search_timeout * 1000
-      })
-      if (row.streamError) {
-        dispatch({ type: 'setBusy', busy: false })
-        dispatch({ type: 'setNote', text: `error: ${oneLine(row.streamError)}` })
-        return
+        ...(entry.title ? { episodeTitle: entry.title } : {}),
+        ...(chosen && typeof chosen.episode.duration === 'number' && chosen.episode.duration > 0
+          ? { episodeDurationSecs: chosen.episode.duration }
+          : {}),
+        animeProvider: provider
       }
-      dispatch({
-        type: 'rewindTo',
-        kind: 'anime',
-        patch: { busy: false, preferredProvider: provider }
+      const torrents = torrentsForAnimeEpisode(allResults, {
+        title: anime.title,
+        episode: entry.number
       })
-      beginDirectStream(row, startAtSecs)
+      const lane = defaultCardLane({
+        prefer: config.prefer,
+        remembered: laneMemoryRef.current[laneMemoryKey(ctx)],
+        hasTorrents: torrents.length > 0,
+        streamsAvailable: config.stream_sources.length > 0
+      })
+      dispatch({
+        type: 'push',
+        route: { kind: 'sourcecard', ctx, lane, torrentIndex: 0, streamIndex: 0 }
+      })
     },
-    [audio, beginDirectStream, config.search_timeout]
+    [audio, allResults, config.prefer, config.stream_sources.length]
   )
 
   const pickFile = useCallback(
@@ -724,6 +1057,7 @@ export function App({
       } else if (r.kind === 'detail') {
         parts.push(detailContextFor(r, seriesIndex, movieRows))
       } else if (r.kind === 'anime') parts.push(r.title)
+      else if (r.kind === 'sourcecard') parts.push(cardContextLabel(r.ctx))
       else if (r.kind === 'stream') parts.push('stream')
     }
     return parts
@@ -864,9 +1198,42 @@ export function App({
             return offer ? offer.positionSecs : null
           }}
           onToggleAudio={() => dispatch({ type: 'toggleAudio' })}
-          onPick={(entry, provider, startAtSecs) => {
-            void pickAnime(route, entry, provider, startAtSecs)
-          }}
+          onPick={(entry, provider) => pickAnime(route, entry, provider)}
+          onBack={goBack}
+        />
+      )
+    }
+
+    case 'sourcecard': {
+      if (!cardView) return searchScreen
+      return (
+        <SourceCardScreen
+          crumbs={crumbs}
+          ctx={cardView.ctx}
+          contextLabel={cardView.contextLabel}
+          torrents={cardView.torrents}
+          titleId={cardTitleId}
+          identifying={cardIdentifying}
+          identityError={
+            cardTitleState?.done && cardTitleState.id === null
+              ? 'metadata lookup failed or found no match — streams need an IMDb id'
+              : null
+          }
+          streamInput={cardStreamInput}
+          streamSourceIds={config.stream_sources}
+          streamTimeoutMs={config.stream_timeout * 1000}
+          streamFallback={config.stream_fallback}
+          lane={route.lane}
+          torrentIndex={route.torrentIndex}
+          streamIndex={route.streamIndex}
+          note={route.note ?? null}
+          hunting={hunting}
+          autoPlay={route.autoPlay ?? null}
+          resumeForTorrent={resumeForCardTorrent}
+          onCursor={handleCardCursor}
+          onNote={handleCardNote}
+          onPlayTorrent={handleCardPlayTorrent}
+          onPlayStream={handleCardPlayStream}
           onBack={goBack}
         />
       )
@@ -890,6 +1257,13 @@ export function App({
             }
             break
           }
+          if (r?.kind === 'sourcecard' && r.ctx.kind === 'episode') {
+            wanted = {
+              season: r.ctx.ref.kind === 'season' ? r.ctx.ref.season : null,
+              episode: r.ctx.episode
+            }
+            break
+          }
         }
         return (
           <FilePickerScreen
@@ -901,6 +1275,19 @@ export function App({
           />
         )
       }
+      const directCandidate: DirectCandidateView | null = direct
+        ? {
+            label: direct.candidate.label,
+            sourceId: direct.candidate.sourceId,
+            quality: direct.candidate.quality,
+            language: direct.candidate.language,
+            subtitles: stats?.direct?.subtitles ?? direct.candidate.subtitles ?? [],
+            index: direct.index,
+            total: direct.total,
+            relayed: direct.relayed,
+            url: direct.candidate.url
+          }
+        : null
       return (
         <StreamScreen
           crumbs={crumbs}
@@ -912,6 +1299,11 @@ export function App({
           keepCache={config.keep_cache}
           keepDir={keep ? config.keep_directory : null}
           onStop={() => void teardownStream()}
+          directCandidate={directCandidate}
+          startedAt={direct?.startedAt ?? null}
+          fallback={fallback}
+          onFallback={handleFallback}
+          onCycleQuality={direct ? cycleQuality : undefined}
         />
       )
     }

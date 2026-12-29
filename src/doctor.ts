@@ -30,15 +30,22 @@ import { metaCacheDir } from './utils/cache.js'
 import { formatBytes } from './utils/format.js'
 import { logFile } from './utils/log.js'
 import { rankLanAddresses, type NetworkInterfaceMap } from './utils/lan.js'
+import { registerEveryStreamSource } from './utils/anime-sources.js'
+import { listStreamSources } from './streams/registry.js'
+import type { StreamResolveInput, StreamSource } from './streams/types.js'
 
 export interface DoctorOptions {
   config: TorrentialConfig
   /** loadConfig() result, so its warnings can be echoed verbatim. */
   loaded?: LoadConfigResult
-  /** Skip the indexer probes (offline runs, CI). */
+  /** Skip the indexer and stream probes (offline runs, CI). */
   skipProviders?: boolean
   /** Per-provider probe budget in milliseconds. */
   providerTimeoutMs?: number
+  /** Per-stream-source probe budget in milliseconds (short on purpose). */
+  streamProbeTimeoutMs?: number
+  /** Injected stream sources for tests (skips the real registration). */
+  streamSources?: readonly StreamSource[]
   /** Injected for tests: the command prints through this instead of stdout. */
   print?: (line?: string) => void
 }
@@ -50,6 +57,22 @@ export interface DoctorResult {
 }
 
 const PROBE_QUERY = 'sintel'
+
+/** Fixed titles used for the stream-source probes (one per source). */
+export const STREAM_PROBE_ANIME_INPUT: StreamResolveInput = {
+  id: { kind: 'anime', anilistId: 154587, malId: 52991, title: 'Sousou no Frieren' },
+  episode: 1,
+  audio: 'sub'
+}
+
+export const STREAM_PROBE_MOVIE_INPUT: StreamResolveInput = {
+  id: { kind: 'movie', imdb: 'tt0816692', title: 'Interstellar', year: 2014 }
+}
+
+/** Anime stream ids take the anime probe; movie/TV sources take the movie probe. */
+function isAnimeStreamSource(id: string): boolean {
+  return id === 'hiyori' || id === 'anicli'
+}
 
 export async function runDoctor(opts: DoctorOptions): Promise<DoctorResult> {
   const out = opts.print ?? ((line = ''): void => void process.stdout.write(line + '\n'))
@@ -241,6 +264,66 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorResult> {
     }
   }
 
+  /* ── stream sources ──────────────────────────────────────────── */
+  section('stream sources')
+  const enabledStreams = Array.isArray(config.stream_sources) ? config.stream_sources : []
+  if (opts.skipProviders) {
+    out('    skipped (--doctor --offline)')
+  } else if (enabledStreams.length === 0) {
+    out('    no stream sources enabled (stream_sources is empty)')
+  } else {
+    let available: readonly StreamSource[]
+    if (opts.streamSources) {
+      available = opts.streamSources
+    } else {
+      registerEveryStreamSource()
+      available = listStreamSources()
+    }
+    const byId = new Map(available.map(s => [s.id, s]))
+    const registeredIds = available.map(s => s.id)
+    const timeout = opts.streamProbeTimeoutMs ?? Math.min(8_000, Math.max(3_000, config.stream_timeout * 1000))
+    const probeIds: string[] = []
+    for (const id of enabledStreams) {
+      if (!byId.has(id)) {
+        warn(
+          `unknown stream source "${id}"`,
+          `valid: ${registeredIds.join(', ') || 'none registered'}`
+        )
+      } else if (!probeIds.includes(id)) {
+        probeIds.push(id)
+      }
+    }
+    const results = await Promise.all(
+      probeIds.map(async id => {
+        const source = byId.get(id)!
+        const input = isAnimeStreamSource(id) ? STREAM_PROBE_ANIME_INPUT : STREAM_PROBE_MOVIE_INPUT
+        const startedAt = Date.now()
+        try {
+          const candidates = await withTimeout(source.resolve(input, { timeoutMs: timeout }), timeout + 250)
+          return { id, count: candidates.length, ms: Date.now() - startedAt, error: null as string | null }
+        } catch (err) {
+          return {
+            id,
+            count: 0,
+            ms: Date.now() - startedAt,
+            error: err instanceof Error ? err.message : String(err)
+          }
+        }
+      })
+    )
+    for (const r of results) {
+      if (r.error) warn(`${r.id} broken`, `${r.error} (${r.ms} ms)`)
+      else if (r.count > 0) ok(`${r.id} ok`, `${r.count} candidate${r.count === 1 ? '' : 's'} · ${r.ms} ms`)
+      else warn(`${r.id} broken`, `no candidates in ${r.ms} ms`)
+    }
+    if (results.length > 0 && results.every(r => r.error !== null || r.count === 0)) {
+      bad(
+        'no stream source is reachable',
+        'try --stream-sources, check your connection, or run with --offline'
+      )
+    }
+  }
+
   /* ── hints ───────────────────────────────────────────────────── */
   section('next steps')
   const log = logFile()
@@ -259,6 +342,24 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorResult> {
   out('')
 
   return { ok: failures.length === 0, failures, warnings }
+}
+
+/** Hard cap around one probe, so a source that ignores its timeout cannot hang doctor. */
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`timed out after ${ms} ms`)), ms)
+    timer.unref?.()
+    promise.then(
+      value => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      err => {
+        clearTimeout(timer)
+        reject(err instanceof Error ? err : new Error(String(err)))
+      }
+    )
+  })
 }
 
 /** macOS Application Firewall state, or null when it cannot be read. */

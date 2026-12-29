@@ -12,6 +12,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { configDir } from '../config.js'
+import type { TitleId } from '../types.js'
 import { log } from './log.js'
 
 export interface WatchedEntry {
@@ -45,13 +46,21 @@ export interface SessionState {
   history: string[]
   /** seriesKey → last streamed episode. */
   watched: Record<string, WatchedEntry>
+  /**
+   * titleKey → canonical TitleId (see utils/metadata.ts titleKey()). Metadata
+   * and ID mappings only — never resolved stream URLs. Missing from older
+   * files, which load as an empty map.
+   */
+  titles: Record<string, TitleId>
 }
 
 export const HISTORY_LIMIT = 20
 /** Bound the ledger so a long-lived install cannot grow without limit. */
 export const WATCHED_LIMIT = 200
+/** Bound the title-identity cache (titleKey → TitleId). */
+export const TITLE_CACHE_LIMIT = 300
 
-export const EMPTY_STATE: SessionState = { version: 1, history: [], watched: {} }
+export const EMPTY_STATE: SessionState = { version: 1, history: [], watched: {}, titles: {} }
 
 /* ------------------------------------------------------------------ *
  * Paths
@@ -89,6 +98,45 @@ function isResumePoint(value: unknown): value is ResumePoint {
   return durationOk && typeof point.torrent === 'string' && typeof point.fileName === 'string'
 }
 
+function isPositiveInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0
+}
+
+/** Validate one cached TitleId from disk; null for anything malformed. */
+export function normalizeTitleId(value: unknown): TitleId | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
+  const raw = value as Record<string, unknown>
+  if (raw.kind !== 'movie' && raw.kind !== 'series' && raw.kind !== 'anime') return null
+  if (typeof raw.title !== 'string' || raw.title.trim().length === 0) return null
+  const out: TitleId = { kind: raw.kind, title: raw.title.trim().slice(0, 300) }
+  if (typeof raw.imdb === 'string' && raw.imdb.trim().length > 0) {
+    out.imdb = raw.imdb.trim().slice(0, 40)
+  }
+  if (isPositiveInt(raw.anilistId)) out.anilistId = raw.anilistId
+  if (isPositiveInt(raw.malId)) out.malId = raw.malId
+  if (isPositiveInt(raw.year) && raw.year >= 1900 && raw.year <= 2100) out.year = raw.year
+  return out
+}
+
+function sameTitleId(a: TitleId, b: TitleId): boolean {
+  return (
+    a.kind === b.kind &&
+    a.title === b.title &&
+    a.imdb === b.imdb &&
+    a.anilistId === b.anilistId &&
+    a.malId === b.malId &&
+    a.year === b.year
+  )
+}
+
+/** Keep the newest N title mappings (insertion order = recency). */
+function capTitles(entries: Array<[string, TitleId]>): Record<string, TitleId> {
+  const kept = entries.length > TITLE_CACHE_LIMIT ? entries.slice(entries.length - TITLE_CACHE_LIMIT) : entries
+  const titles: Record<string, TitleId> = {}
+  for (const [key, id] of kept) titles[key] = id
+  return titles
+}
+
 /**
  * Validate anything that came off disk. Unknown shapes are dropped rather
  * than repaired, so a hand-mangled state.json degrades to "no history"
@@ -118,7 +166,17 @@ export function normalizeState(raw: unknown): SessionState {
     }
   }
 
-  return { version: 1, history, watched: capWatched(watched) }
+  const titleEntries: Array<[string, TitleId]> = []
+  if (typeof input.titles === 'object' && input.titles !== null && !Array.isArray(input.titles)) {
+    for (const [key, value] of Object.entries(input.titles as Record<string, unknown>)) {
+      const cleanKey = key.trim()
+      if (cleanKey.length === 0) continue
+      const id = normalizeTitleId(value)
+      if (id) titleEntries.push([cleanKey, id])
+    }
+  }
+
+  return { version: 1, history, watched: capWatched(watched), titles: capTitles(titleEntries) }
 }
 
 /** Newest N entries by timestamp — the ledger is bounded, not unbounded. */
@@ -134,6 +192,34 @@ function capWatched(watched: Record<string, WatchedEntry>): Record<string, Watch
     if (entry) capped[key] = entry
   }
   return capped
+}
+
+/* ------------------------------------------------------------------ *
+ * Title identity cache (titleKey → TitleId)
+ * ------------------------------------------------------------------ */
+
+/** Cached TitleId for one titleKey, or null when absent/corrupt. */
+export function getCachedTitleId(state: SessionState, key: string): TitleId | null {
+  const cleanKey = key.trim()
+  if (cleanKey.length === 0) return null
+  const hit = state.titles?.[cleanKey]
+  return hit ? normalizeTitleId(hit) : null
+}
+
+/**
+ * Remember titleKey → TitleId. Re-caching the same mapping returns the same
+ * object so callers can skip a render; a new mapping moves to newest and the
+ * map stays bounded to TITLE_CACHE_LIMIT entries.
+ */
+export function cacheTitleId(state: SessionState, key: string, id: TitleId): SessionState {
+  const cleanKey = key.trim()
+  const cleanId = normalizeTitleId(id)
+  if (cleanKey.length === 0 || !cleanId) return state
+  const existing = state.titles?.[cleanKey]
+  if (existing && sameTitleId(existing, cleanId)) return state
+  const entries = Object.entries(state.titles ?? {}).filter(([entryKey]) => entryKey !== cleanKey)
+  entries.push([cleanKey, cleanId])
+  return { ...state, titles: capTitles(entries) }
 }
 
 /**

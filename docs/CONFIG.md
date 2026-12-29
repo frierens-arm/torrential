@@ -130,6 +130,68 @@ surfacing an error with hints.
 Per-provider deadline. One slow or blocked source never stalls the others;
 its chip simply turns `✗` with the reason.
 
+## Two lanes (v2.5)
+
+A movie, episode or anime episode opens a source card with two sections:
+`TORRENTS` and `STREAMS`. These keys decide the stream lane. Every key has a
+CLI override that wins for one session.
+
+### `prefer` — string, default `"auto"`
+
+Default lane and cursor on the source card.
+
+| Value | Behavior |
+|---|---|
+| `"auto"` | Torrents first when the card has torrent rows; with `auto`, the lane you last played is remembered per show for the session (not written to `state.json`) |
+| `"torrent"` | Start on the torrent lane (falls back to stream when there are no torrent rows) |
+| `"stream"` | Start on the stream lane (falls back to torrent when no stream source applies) |
+
+Unknown values warn and fall back to `"auto"`. CLI: `--prefer torrent|stream|auto`.
+
+### `stream_sources` — string[], default `["hiyori", "vidsrc"]`
+
+Stream-lane sources tried in order. Anime sources (`hiyori`, `anicli`) serve
+anime cards; movie/TV sources (`vidsrc`, `twoembed`, `autoembed`) serve movie
+and series cards. A source that does not apply to the card is never asked.
+Aliases: `anicli`/`ani-cli`, `twoembed`/`2embed`, `autoembed`/`auto-embed`.
+CLI: `--stream-sources hiyori,vidsrc`.
+
+### `stream_relay` — boolean, default `true`
+
+Play header-gated stream candidates through a loopback relay on `127.0.0.1`.
+The player gets the relay URL and the upstream headers (Referer, User-Agent,
+Cookie) stay on the relay session; subtitle tracks are proxied through the same
+session. Set to `false` to pass the candidate URL straight to the player with
+`--referrer` (direct pass-through). Referer, subtitles and skip times work in
+both modes. CLI: `--no-stream-relay`.
+
+### `stream_timeout` — number, default `12` (seconds, seconds)
+
+Per-source deadline for the stream lane. A slow source never blocks the card:
+torrent rows are usable at once and the stream list fills in when sources
+answer.
+
+### `stream_fallback` — boolean, default `true`
+
+With `true`, the card asks every applicable stream source and a failed stream
+candidate retries the next candidate in the queue once before the error is
+shown. With `false`, only the first applicable source is asked and failures
+surface at once. CLI: `--no-stream-fallback`.
+
+### `mpv_ipc` — boolean, default `true`
+
+Playback clock over JSON IPC. When the player is mpv or IINA, torrential adds
+`--input-ipc-server=<socket>` (mpv) or `--mpv-input-ipc-server=<socket>`
+(IINA) and feeds `time-pos` / `duration` into the stream screen and the direct
+resume point. VLC and custom players get no IPC flag; without a clock the
+screen shows elapsed time only and never a fake percentage. CLI:
+`--no-mpv-ipc`.
+
+Stream source health is in-memory: three consecutive failures mark a source
+down for 30 minutes — it dims, sorts last and is skipped until the cooldown
+passes. `torrential --doctor` shows `ok` or `broken` per stream source.
+Resolved stream URLs are never written to `state.json` or `torrential.log`.
+
 ## Content mode
 
 ### `mode` — string, default `"auto"`

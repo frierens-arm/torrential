@@ -3,12 +3,80 @@
 Notable changes to **torrential**. The CLI flags and `config.json` keys are the
 public surface; anything marked *internal* can change without notice.
 
-## Unreleased
+## 2.5.0 — unreleased
+
+Two lanes, one card: the torrent lane as before, plus a stream lane (direct
+HLS/MP4 from free, keyless community APIs). One search, one results list, one
+source card per movie or episode. Everything stays local, keyless and free.
+
+### Added
+- **Source card.** Picking a movie, an episode or an anime episode opens one
+  card with `TORRENTS` (ranked by seeders) and `STREAMS` (candidates from
+  `resolveStreamLane()`, grouped by source with a health dot; down sources dim
+  and sort last). Keys: `↑`/`↓` move, `t` torrent lane, `s` stream lane,
+  `⏎` play selected, `1`–`9` pick a quality or source, `q` cycles stream
+  quality before playback, `b`/`Esc` back. Torrents show at once; streams
+  resolve in the background and never block the card.
+- **Stream lane.** `resolveStreamLane()` sources: `hiyori`, `anicli` (anime)
+  and `vidsrc`, `twoembed`, `autoembed` (movies/TV). Anime works in both lanes
+  in the same TUI, with no ani-cli window and no mode switch.
+- **Lane preference and memory.** `prefer` (`auto` | `torrent` | `stream`)
+  picks the default lane and cursor. With `auto`, the lane you last played is
+  remembered per show for the session. `--prefer` overrides it.
+- **Lane fallback in place.** A dead torrent (metadata timeout / dead swarm)
+  or a failed stream offers the other lane on the same screen: `press s to try
+  a stream for this episode` / `press t to try a torrent for this episode`.
+  No new search. `stream_fallback: true` retries the next stream candidate
+  once before showing the error.
+- **Loopback relay for header-gated streams.** With `stream_relay: true` the
+  player and the phone share receive a loopback relay URL and the upstream
+  headers (Referer, User-Agent, Cookie) stay on the relay session; subtitles
+  are proxied too. With `stream_relay: false` the candidate URL is passed
+  through directly with its Referer. Referer, subtitles and skip times work in
+  both modes.
+- **Playback clock (mpv / IINA).** With `mpv_ipc: true` the player gets
+  `--input-ipc-server` (mpv) or `--mpv-input-ipc-server` (IINA) and `time-pos`
+  / `duration` feed `StreamStats.positionSecs` / `durationSecs`. Direct anime
+  episodes resume through the existing `state.json` rules. Without a clock the
+  stream screen shows elapsed time only — never a faked percentage.
+- **StreamScreen direct block.** Source label, quality (with candidate
+  `n/total`), audio, subtitle tracks, relay or pass-through mode, position and
+  duration (or elapsed only), and the fallback hint line. Torrent rows stay
+  hidden for direct streams. `--no-player` prints the stream URL on screen.
+- **Stream source health.** Three consecutive failures mark a source down for
+  30 minutes; it dims, sorts last and is skipped until its cooldown passes.
+  `--doctor` prints `ok` or `broken` per stream source.
+- **CLI flags.** `--prefer torrent|stream|auto`, `--stream-sources <ids>`,
+  `--no-stream-relay`, `--no-stream-fallback`, `--no-mpv-ipc`.
+- **Config keys.** `prefer`, `stream_sources`, `stream_relay`,
+  `stream_timeout`, `stream_fallback`, `mpv_ipc`.
+
+### Changed
+- **Movies, episodes and anime episodes open the source card** instead of the
+  old torrent-only pre-flight card. The `detail` route stays for compatibility.
+- **Resolved stream URLs are never cached or logged.** They live on the
+  in-memory candidate/stat objects only, never in `state.json`,
+  `torrential.log` (player argv logs redact every http(s) URL) or test
+  snapshots. Metadata and ID mappings are still cached.
+- **`--no-tui` / `--no-player`, `--doctor`, phone share, skins and the
+  existing keybindings are unchanged** for the torrent lane.
+
+### Tests
+- `test/card.test.ts`: source grouping and down-last ordering, card cursor
+  keys, digit and lane jumps, `prefer`/memory/default lane, fallback offers,
+  relay wiring (real `StreamRelay` session), subtitle proxying, clock wiring
+  (`applyClockSnapshot`, `directClockLabel`, IPC argv for mpv/IINA/VLC/custom,
+  `redactUrlArgs`), one-shot stream retry and dead-torrent detection.
+- `test/relay.test.ts`, `test/streams.test.ts`, `test/health.test.ts`,
+  `test/direct.test.ts`, `test/players.test.ts` and `test/navigation.test.ts`
+  keep covering the foundation and earlier parts.
+
+### Phone web player: liquid glass
 
 Liquid glass for the phone web player, ported from
 [rust-glass](https://github.com/MasterKPG/rust-glass).
 
-### Added
+#### Added
 - **The phone page now wears real liquid glass.** When WebGL is available, one
   canvas draws every pane with the rust-glass optical model: continuous
   squircle corners, a curved bevel that refracts the film behind the glass,
@@ -26,13 +94,13 @@ Liquid glass for the phone web player, ported from
 - **The CSS/SVG glass stays as the fallback** when WebGL is unavailable, a
   context is lost, or the phone asks for `prefers-reduced-transparency`.
 
-### Changed
+#### Changed
 - **The glass is clearer and punches harder.** Blur dropped from 4.2 / 0.5 / 11
   to 1.2 / 0 / 3, the tint lets far more of the film show through, and stronger
   refraction, chromatic dispersion, inner glow, rim light and dark edge make
   the pane edges pop without a heavy dark slab over the video.
 
-### Fixed
+#### Fixed
 - **The inline options sheet was squeezed to a sliver.** `.sheet` is absolutely
   positioned again, so the sheet overlays the player instead of competing with
   the video in the flex stage.
@@ -40,7 +108,7 @@ Liquid glass for the phone web player, ported from
   sheet and toast now sit above the WebGL layer; the idle slide also repaints
   the canvas so no pane stays frozen after the controls leave.
 
-### Tests
+#### Tests
 - `test/share.test.ts` checks the rust-glass presets and shader markers, parses
   the inline script with `vm.Script`, and raises the self-contained page budget
   to 64 KB (currently about 59 KB).

@@ -84,6 +84,10 @@ export interface HiyoriStream {
   referer?: string
   priority?: number
   isActive?: boolean
+  /** Optional quality metadata when the unofficial API provides it. */
+  quality?: string | number | null
+  height?: number | null
+  label?: string | null
 }
 
 export interface HiyoriSubtitle {
@@ -118,6 +122,8 @@ export interface AniSkipResponse {
 export interface ApiOptions {
   timeoutMs?: number
   signal?: AbortSignal
+  /** Alternate API base (tests point this at fixtures); defaults to HIYORI_API_BASE. */
+  baseUrl?: string
 }
 
 /* ------------------------------------------------------------------ *
@@ -126,6 +132,24 @@ export interface ApiOptions {
 
 function isHttpUrl(value: unknown): value is string {
   return typeof value === 'string' && /^https?:\/\//i.test(value)
+}
+
+/**
+ * Quality advertised by a stream's metadata: `quality` ("1080p" / 1080),
+ * `height` (1080), or a resolution tucked into `label` / `server`
+ * ("Server · 720p"). Undefined when the stream does not say.
+ */
+export function hiyoriStreamQuality(stream: HiyoriStream | null | undefined): string | undefined {
+  if (!stream) return undefined
+  const text = [stream.quality, stream.height, stream.label, stream.server]
+    .filter(v => v !== null && v !== undefined)
+    .map(v => String(v))
+  for (const value of text) {
+    const match = /\b(2160|1440|1080|720|480|360|240)\s*p?\b/i.exec(value)
+    if (match) return `${match[1]}p`
+    if (/\b(4k|uhd)\b/i.test(value)) return '2160p'
+  }
+  return undefined
 }
 
 /**
@@ -324,7 +348,15 @@ export function animeErrorRow(input: ResolveAnimeStreamInput, message: string): 
  * ------------------------------------------------------------------ */
 
 const EPISODES_TTL_MS = 5 * 60_000
-const episodesCache = new Map<number, { data: HiyoriEpisodesResponse; at: number }>()
+const episodesCache = new Map<string, { data: HiyoriEpisodesResponse; at: number }>()
+
+function apiBaseOf(opts: ApiOptions = {}): string {
+  return (opts.baseUrl ?? HIYORI_API_BASE).replace(/\/+$/, '')
+}
+
+function episodesCacheKey(base: string, anilistId: number): string {
+  return `${base}|${anilistId}`
+}
 
 /** Drop cached episode lists (used by tests). */
 export function clearHiyoriCache(): void {
@@ -332,11 +364,15 @@ export function clearHiyoriCache(): void {
 }
 
 /** Cached episode/mapping response, if a recent one is in memory. */
-export function cachedAnimeEpisodes(anilistId: number): HiyoriEpisodesResponse | null {
-  const hit = episodesCache.get(anilistId)
+export function cachedAnimeEpisodes(
+  anilistId: number,
+  baseUrl: string = HIYORI_API_BASE
+): HiyoriEpisodesResponse | null {
+  const key = episodesCacheKey(baseUrl.replace(/\/+$/, ''), anilistId)
+  const hit = episodesCache.get(key)
   if (!hit) return null
   if (Date.now() - hit.at > EPISODES_TTL_MS) {
-    episodesCache.delete(anilistId)
+    episodesCache.delete(key)
     return null
   }
   return hit.data
@@ -347,7 +383,7 @@ export async function searchAnime(
   opts: ApiOptions & { perPage?: number } = {}
 ): Promise<HiyoriSearchResponse> {
   const perPage = Math.max(1, Math.min(25, opts.perPage ?? 8))
-  const url = `${HIYORI_API_BASE}/search?query=${encodeURIComponent(query)}&per_page=${perPage}`
+  const url = `${apiBaseOf(opts)}/search?query=${encodeURIComponent(query)}&per_page=${perPage}`
   const response = await fetchJson<HiyoriSearchResponse>(url, {
     timeoutMs: opts.timeoutMs ?? 12_000,
     signal: opts.signal
@@ -362,14 +398,15 @@ export async function getAnimeEpisodes(
   anilistId: number,
   opts: ApiOptions = {}
 ): Promise<HiyoriEpisodesResponse> {
-  const cached = cachedAnimeEpisodes(anilistId)
+  const base = apiBaseOf(opts)
+  const cached = cachedAnimeEpisodes(anilistId, base)
   if (cached) return cached
-  const data = await fetchJson<HiyoriEpisodesResponse>(`${HIYORI_API_BASE}/episodes/${anilistId}`, {
+  const data = await fetchJson<HiyoriEpisodesResponse>(`${base}/episodes/${anilistId}`, {
     timeoutMs: opts.timeoutMs ?? 12_000,
     signal: opts.signal
   })
   if (data && typeof data === 'object') {
-    episodesCache.set(anilistId, { data, at: Date.now() })
+    episodesCache.set(episodesCacheKey(base, anilistId), { data, at: Date.now() })
   }
   return data ?? {}
 }
@@ -377,7 +414,7 @@ export async function getAnimeEpisodes(
 export async function getAnimeWatch(watchId: string, opts: ApiOptions = {}): Promise<HiyoriWatchResponse> {
   const clean = watchId.replace(/^\/+/, '')
   const path = clean.startsWith('watch/') ? clean : `watch/${clean}`
-  const data = await fetchJson<HiyoriWatchResponse>(`${HIYORI_API_BASE}/${path}`, {
+  const data = await fetchJson<HiyoriWatchResponse>(`${apiBaseOf(opts)}/${path}`, {
     timeoutMs: opts.timeoutMs ?? 12_000,
     signal: opts.signal
   })
@@ -415,15 +452,35 @@ export interface ResolveAnimeStreamInput {
   provider?: string
   timeoutMs?: number
   signal?: AbortSignal
+  /** Alternate API base (tests point this at fixtures); defaults to HIYORI_API_BASE. */
+  baseUrl?: string
 }
 
+/** Everything one hiyori episode lookup yields, before picking a stream. */
+export interface ResolvedHiyoriEpisode {
+  provider: string
+  watchId: string
+  malId?: number
+  episodeTitle?: string
+  episodeDurationSecs?: number
+  /** Every active HLS stream, priority-sorted (never just the first). */
+  streams: HiyoriStream[]
+  subtitles: StreamSubtitle[]
+  intro: SkipRange | null
+  outro: SkipRange | null
+}
+
+export type HiyoriEpisodeResult =
+  | { ok: true; data: ResolvedHiyoriEpisode }
+  | { ok: false; error: string }
+
 /**
- * Resolve one episode to a direct HLS row: episode list → provider episode →
- * watch response → best active HLS stream. Never throws: failures come back
- * as an error row with `streamError` so the search and TUI stay alive.
+ * Shared hiyori episode resolution: episode list → provider episode → watch
+ * response → all active HLS streams, subtitles and skip windows. Never
+ * throws; failures come back as `{ ok: false, error }`.
  */
-export async function resolveAnimeStream(input: ResolveAnimeStreamInput): Promise<SearchResult> {
-  const opts: ApiOptions = { timeoutMs: input.timeoutMs, signal: input.signal }
+export async function resolveHiyoriEpisode(input: ResolveAnimeStreamInput): Promise<HiyoriEpisodeResult> {
+  const opts: ApiOptions = { timeoutMs: input.timeoutMs, signal: input.signal, baseUrl: input.baseUrl }
   try {
     const data = await getAnimeEpisodes(input.anilistId, opts)
     const malId =
@@ -434,19 +491,18 @@ export async function resolveAnimeStream(input: ResolveAnimeStreamInput): Promis
           : undefined
     const source = selectAnimeSource(data, input.audio, input.episode, input.provider)
     if (!source) {
-      return animeErrorRow(
-        input,
-        `no ${input.audio} episode ${input.episode} for ${input.title} in the anime provider`
-      )
+      return {
+        ok: false,
+        error: `no ${input.audio} episode ${input.episode} for ${input.title} in the anime provider`
+      }
     }
     const watch = await getAnimeWatch(source.episode.id, opts)
     const streams = pickHlsStreams(watch.streams)
-    const stream = streams[0]
-    if (!stream) {
-      return animeErrorRow(
-        input,
-        `no active HLS stream for ${input.title} ${animeEpisodeLabel(input.episode)} (${input.audio})`
-      )
+    if (streams.length === 0) {
+      return {
+        ok: false,
+        error: `no active HLS stream for ${input.title} ${animeEpisodeLabel(input.episode)} (${input.audio})`
+      }
     }
     const subtitles = pickSubtitles(watch.subtitles)
     let intro = toSkipRange(watch.intro)
@@ -463,33 +519,65 @@ export async function resolveAnimeStream(input: ResolveAnimeStreamInput): Promis
       }
     }
     return {
-      id: `anime:${input.anilistId}:${input.audio}:${input.episode}:${source.provider}`,
-      provider: 'anime',
-      title: input.title,
-      seeders: 0,
-      leechers: 0,
-      sizeBytes: 0,
-      quality: {},
-      anime: true,
-      anilistId: input.anilistId,
-      malId,
-      episodeNumber: input.episode,
-      audio: input.audio,
-      streamUrl: stream.url,
-      referer: stream.referer,
-      subtitles,
-      intro,
-      outro,
-      animeProvider: source.provider,
-      animeWatchId: source.episode.id,
-      episodeTitle: source.episode.title ?? input.episodeTitle,
-      episodeDurationSecs:
-        typeof source.episode.duration === 'number' && source.episode.duration > 0
-          ? source.episode.duration
-          : undefined
+      ok: true,
+      data: {
+        provider: source.provider,
+        watchId: source.episode.id,
+        malId,
+        episodeTitle: source.episode.title ?? input.episodeTitle,
+        episodeDurationSecs:
+          typeof source.episode.duration === 'number' && source.episode.duration > 0
+            ? source.episode.duration
+            : undefined,
+        streams,
+        subtitles,
+        intro,
+        outro
+      }
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
-    return animeErrorRow(input, message.split('\n')[0].trim() || 'anime stream lookup failed')
+    return { ok: false, error: message.split('\n')[0].trim() || 'anime stream lookup failed' }
+  }
+}
+
+/**
+ * Resolve one episode to a direct HLS row: episode list → provider episode →
+ * watch response → best active HLS stream. Never throws: failures come back
+ * as an error row with `streamError` so the search and TUI stay alive.
+ */
+export async function resolveAnimeStream(input: ResolveAnimeStreamInput): Promise<SearchResult> {
+  const result = await resolveHiyoriEpisode(input)
+  if (!result.ok) return animeErrorRow(input, result.error)
+  const data = result.data
+  const stream = data.streams[0]
+  if (!stream) {
+    return animeErrorRow(
+      input,
+      `no active HLS stream for ${input.title} ${animeEpisodeLabel(input.episode)} (${input.audio})`
+    )
+  }
+  return {
+    id: `anime:${input.anilistId}:${input.audio}:${input.episode}:${data.provider}`,
+    provider: 'anime',
+    title: input.title,
+    seeders: 0,
+    leechers: 0,
+    sizeBytes: 0,
+    quality: {},
+    anime: true,
+    anilistId: input.anilistId,
+    malId: data.malId,
+    episodeNumber: input.episode,
+    audio: input.audio,
+    streamUrl: stream.url,
+    referer: stream.referer,
+    subtitles: data.subtitles,
+    intro: data.intro,
+    outro: data.outro,
+    animeProvider: data.provider,
+    animeWatchId: data.watchId,
+    episodeTitle: data.episodeTitle,
+    episodeDurationSecs: data.episodeDurationSecs
   }
 }

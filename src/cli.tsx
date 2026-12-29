@@ -4,11 +4,11 @@ import path from 'node:path'
 import { render } from 'ink'
 import React from 'react'
 import { App } from './ui/App.js'
-import { loadConfig, saveConfig, configPath, configDir, defaultCacheDir, defaultKeepDir, normalizeModeName, type TorrentialConfig } from './config.js'
+import { loadConfig, saveConfig, configPath, configDir, defaultCacheDir, defaultKeepDir, normalizeModeName, normalizePreferName, type TorrentialConfig } from './config.js'
 import { VERSION, NAME, TAGLINE } from './version.js'
 import { detectInstalledPlayers, cachedInstalledPlayers, systemOpener, findOnPath } from './utils/players.js'
 import { looksLikeTorrentId } from './utils/magnet.js'
-import { parseSourcesFlag } from './utils/sources.js'
+import { parseSourcesFlag, parseStreamSourcesFlag } from './utils/sources.js'
 import { setTheme, normalizeThemeName, themeList, DEFAULT_THEME_ID } from './themes.js'
 import { MODE_IDS } from './constants.js'
 import type { SearchMode } from './types.js'
@@ -28,6 +28,14 @@ interface CliArgs {
   port?: number
   sources?: string
   sourceList?: string[]
+  /** --stream-sources: stream-lane source ids in priority order. */
+  streamSourceList?: string[]
+  /** --prefer: default source-card lane (auto | torrent | stream). */
+  prefer?: TorrentialConfig['prefer']
+  /** --no-stream-relay / --no-stream-fallback / --no-mpv-ipc. */
+  noStreamRelay: boolean
+  noStreamFallback: boolean
+  noMpvIpc: boolean
   keep: boolean
   keepDir?: string
   noPlayer: boolean
@@ -80,7 +88,20 @@ const HELP = `
                             (default: ~/Movies/torrential on macOS,
                              ~/Videos/torrential elsewhere)
         --keep-dir <path>   where --keep parks files (also config "keep_directory")
-        --sources <list>    comma list to search this session: tpb, 1337x, nyaa, anime
+    --sources <list>    comma list to search this session: tpb, 1337x, nyaa, anime
+        --stream-sources <list>
+                            stream-lane sources tried in order: hiyori,
+                            anicli (ani-cli), vidsrc, twoembed, autoembed
+                            (default: hiyori,vidsrc)
+        --prefer <lane>     default source-card lane: auto (default), torrent
+                            or stream. auto remembers the lane per show for
+                            the session
+        --no-stream-relay   play stream URLs directly instead of through the
+                            loopback relay (headers go to the player)
+        --no-stream-fallback
+                            do not retry the next stream source once
+        --no-mpv-ipc        disable the mpv/IINA playback clock (elapsed time
+                            only; no resume position for direct streams)
         --mode <name>       content mode for this session: auto (default,
                             shows + movies), tv, or movies. /mode in the
                             search bar shows, applies and saves it
@@ -131,7 +152,10 @@ const HELP = `
   KEYBINDINGS
     j/k or ↑/↓              navigate (series, seasons, episodes, files)
     ⏎                       open the highlighted row (season → episodes →
-                            torrent pre-flight → stream)
+                            source card → stream)
+    source card:            ↑/↓ move · t torrents · s streams · ⏎ play
+                            1-9 pick quality or source · q cycle quality
+                            (streams, before playback) · b/esc back
     n / p                   cycle next / previous torrent for an episode
     g / G                   jump to top / bottom
     PgUp / PgDn             page through long episode lists
@@ -163,6 +187,9 @@ function parseArgs(argv: string[]): CliArgs {
     keep: false,
     noPlayer: false,
     phone: false,
+    noStreamRelay: false,
+    noStreamFallback: false,
+    noMpvIpc: false,
     listPlayers: false,
     keepCache: false,
     clearCache: false,
@@ -181,6 +208,8 @@ function parseArgs(argv: string[]): CliArgs {
     '--config': 'config',
     '-c': 'config',
     '--sources': 'sources',
+    '--stream-sources': 'streamSourceList',
+    '--prefer': 'prefer',
     '--keep-dir': 'keepDir',
     '--lan-ip': 'lanIp',
     '--max-conns': 'maxConns',
@@ -230,6 +259,18 @@ function parseArgs(argv: string[]): CliArgs {
     }
     if (arg === '--offline') {
       args.offline = true
+      continue
+    }
+    if (arg === '--no-stream-relay') {
+      args.noStreamRelay = true
+      continue
+    }
+    if (arg === '--no-stream-fallback') {
+      args.noStreamFallback = true
+      continue
+    }
+    if (arg === '--no-mpv-ipc') {
+      args.noMpvIpc = true
       continue
     }
     if (arg === '--debug') {
@@ -313,6 +354,14 @@ function parseArgs(argv: string[]): CliArgs {
         args.config = value
       } else if (valueKey === 'sources') {
         args.sources = value
+      } else if (valueKey === 'streamSourceList') {
+        const parsedStreams = parseStreamSourcesFlag(value)
+        if (!parsedStreams.sources) fail(parsedStreams.error ?? 'invalid --stream-sources value')
+        args.streamSourceList = parsedStreams.sources
+      } else if (valueKey === 'prefer') {
+        const lane = normalizePreferName(value)
+        if (!lane) fail(`unknown lane "${value}" — available: auto, torrent, stream`)
+        args.prefer = lane
       } else {
         args.keepDir = value
       }
@@ -490,6 +539,11 @@ function main(): void {
     default_player: args.player ?? config.default_player,
     keep_cache: args.keepCache || config.keep_cache,
     providers: args.sourceList ?? config.providers,
+    prefer: args.prefer ?? config.prefer,
+    stream_sources: args.streamSourceList ?? config.stream_sources,
+    stream_relay: args.noStreamRelay ? false : config.stream_relay,
+    stream_fallback: args.noStreamFallback ? false : config.stream_fallback,
+    mpv_ipc: args.noMpvIpc ? false : config.mpv_ipc,
     mode: args.mode ?? config.mode,
     keep_directory: args.keepDir ?? config.keep_directory ?? defaultKeepDir(),
     turbo: args.turbo ?? config.turbo,

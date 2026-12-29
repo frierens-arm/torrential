@@ -27,6 +27,15 @@ pinned and a file picker for multi-file torrents. Movies land in a **flat list**
 best swarm first. `auto` (default) routes each search by classifier vote,
 `--mode tv|movies` pins it, and `/mode` switches live.
 
+**Two lanes (2.5):** torrents as before, plus a **stream lane** — direct HLS/MP4
+from free, keyless community APIs (`hiyori`, `anicli` for anime; `vidsrc`,
+`twoembed`, `autoembed` for movies and TV). One search, one results list, one
+**source card** per movie or episode: `TORRENTS` ranked by seeders and
+`STREAMS` grouped by source with a health dot. Press `t` for a torrent or `s`
+for a stream; if one lane fails, the other is offered in place with one key.
+Anime works in both lanes inside the same TUI — no ani-cli window, no separate
+script, no mode switch. Everything stays local, keyless and free.
+
 Want it on the sofa instead of the desk? Press `l` and scan the QR: the file
 streams to your phone, the desktop player closes, and the computer keeps
 seeding. No phone app, no copy, no download.
@@ -65,6 +74,31 @@ seeding. No phone app, no copy, no download.
   (MP4 `moov` / MKV `Cues`) start downloading before the player opens, and a
   playhead-tracking turbo server keeps a rolling priority window ahead of
   playback.
+- **One source card, two lanes** — picking a movie, an episode or an anime
+  episode opens a card with both sections. `t`/`s` switch lane, `1`–`9` pick a
+  quality or source, `q` cycles stream quality before playback, `b`/`esc` goes
+  back. Torrents show at once; streams resolve in the background and never
+  block the card. `prefer` (`auto`/`torrent`/`stream`) decides where the cursor
+  starts, and `auto` remembers the lane you last played per show for the
+  session.
+- **Fallback in place** — a dead torrent (metadata timeout / dead swarm) or a
+  broken stream offers the other lane on the same screen (`press s to try a
+  stream…` / `press t to try a torrent…`) with no new search.
+  `stream_fallback: true` retries the next stream candidate once before
+  showing the error.
+- **Header-gated streams through a loopback relay** — with `stream_relay` on,
+  the player gets a `127.0.0.1` relay URL and Referer/User-Agent/Cookie stay on
+  the relay session; subtitles are proxied too. With it off, today's direct
+  pass-through keeps the Referer on the player argv. Referer, subtitles and
+  skip times work in both modes. Resolved stream URLs are never cached or
+  logged.
+- **Playback clock and resume** — with `mpv` or IINA and `mpv_ipc` on, the
+  player's `time-pos` and `duration` feed the stream screen and the direct
+  anime resume point (`state.json`, same rules as torrents). Without a clock,
+  the screen shows elapsed time only — never a faked percentage.
+- **Stream source health** — three consecutive failures mark a source down for
+  30 minutes: it dims, sorts last and is skipped until its cooldown passes.
+  `--doctor` prints `ok` or `broken` per source.
 - **Any player** — system default handler out of the box, with an automatic
   mpv → VLC → IINA fallback chain. `torrential -df iina` validates and saves your
   choice; `--list-players` shows what's installed.
@@ -137,6 +171,11 @@ torrential --player mpv --port 9000 "severance"
 torrential -k "the last of us"    # keep the file (~/Movies/torrential)
 torrential --keep=~/watchlist "frieren"
 torrential --sources tpb,nyaa "severance"     # skip a blocked source
+torrential --prefer stream "oppenheimer"      # start the source card on streams
+torrential --stream-sources hiyori,vidsrc "frieren"   # stream sources, in order
+torrential --no-stream-relay "oppenheimer"   # direct pass-through (Referer to mpv)
+torrential --no-mpv-ipc "oppenheimer"        # no playback clock (elapsed time only)
+torrential --no-stream-fallback "oppenheimer" # no retry of the next stream candidate
 torrential --phone "severance"    # scannable QR; playback moves to your phone
 torrential --phone --lan-ip 192.168.1.42 "severance"   # pin the QR address
 torrential --doctor               # check Node, player, port, sources
@@ -227,9 +266,12 @@ file cannot eat the bandwidth the desktop player needs.
 | Key | Action |
 |---|---|
 | `j` / `k`, `↑` / `↓` | move the selection |
-| `⏎` | open the row: series → seasons → episodes → pre-flight → stream (also applies a skin in the picker); on a saved episode it resumes |
-| `r` | on the pre-flight card: start over instead of resuming |
-| `n` / `p` | cycle next / previous torrent on the pre-flight card |
+| `⏎` | open the row: series → seasons → episodes → source card → stream (also applies a skin in the picker); on a saved episode it resumes |
+| `t` / `s` | on the source card: play the highlighted torrent / stream candidate |
+| `1`–`9` | on the source card: pick a stream quality or source directly |
+| `q` | on the source card: cycle stream quality before playback; on a direct stream before playback starts: next quality |
+| `r` | on the source card: start over instead of resuming the highlighted torrent |
+| `n` / `p` | cycle next / previous torrent on the source card |
 | `g` / `G` | jump to top / bottom |
 | `PgUp` / `PgDn` | page through long lists |
 | `l` | mirror playback to your phone (QR) / take it back on this machine at the same second |
@@ -262,7 +304,13 @@ run. CLI flags always win.
   "max_conns": 200,
   "ram_cache_mb": 256,
   "upload_limit_kbps": 0,
-  "theme": "rain"
+  "theme": "rain",
+  "prefer": "auto",
+  "stream_sources": ["hiyori", "vidsrc"],
+  "stream_relay": true,
+  "stream_timeout": 12,
+  "stream_fallback": true,
+  "mpv_ipc": true
 }
 ```
 
@@ -285,7 +333,10 @@ swarm falls behind. A phone reading the tokenized share URL is treated like any
 other player: its Range requests move the playhead, so the window follows the
 phone the moment the desktop player closes. In practice: you watch while the
 rest falls in, and the cache is wiped when you stop. Details in
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Stream-lane candidates bypass WebTorrent: the URL
+either goes through the loopback relay (headers stay on the relay session) or
+straight to the player with its Referer, while the same player launcher,
+skip times, subtitles and resume rules apply.
 
 ## Troubleshooting
 
@@ -300,6 +351,9 @@ Common cases:
 | `could not start the local stream server` | Port in use — set `port` (torrential also probes nearby ports). |
 | `no player found` | Install mpv/VLC or set `default_player` / `--player`. |
 | A movie search opened the series view | Re-run with `--mode movies`. |
+| A stream source is dim and says `down` | Three consecutive failures marked it down for 30 minutes. Wait out the cooldown, or pick another source; `--doctor` prints `ok` or `broken` per stream source. |
+| A direct stream fails with a header error | Keep `stream_relay` on (the default): the relay sends the Referer/User-Agent/Cookie so the player gets a clean loopback URL. |
+| Direct stream shows elapsed time but no position or resume | The clock needs mpv or IINA and `mpv_ipc: true`. VLC and custom players play streams without a clock by design. |
 | No `resume at 12:34` on an episode you stopped | `ffprobe` is missing (it ships with ffmpeg), the release is a different one, or the file was ~finished — all three start from the top by design. |
 | Phone cannot load the QR URL | Run `--doctor` first. On macOS, allow your terminal in Privacy and Security → Local Network — without it the OS drops incoming LAN connections silently. Also disable router client/AP isolation and avoid guest SSIDs. |
 | `phone share: no LAN IPv4 address found` | No routable LAN address was detected (VPN-only or unusual adapter). Pass `--lan-ip <your-computer-ip>`; the stream URL is printed under the QR as a fallback. |

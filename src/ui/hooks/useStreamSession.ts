@@ -5,15 +5,27 @@ import type {
   KeptFile,
   ReadyInfo,
   SearchResult,
+  StreamCandidate,
   StreamStats,
   StreamTarget
 } from '../../types.js'
 import type { TorrentialConfig } from '../../config.js'
 import { StreamEngine } from '../../engine/stream.js'
 import type { EngineHost } from '../../engine/host.js'
-import { formatBytes, truncateStart } from '../../utils/format.js'
-import { buildDirectPlaybackSpec, buildDirectStats, directSkipNote } from '../../utils/direct.js'
+import { StreamRelay } from '../../streams/relay.js'
+import { formatBytes, oneLine, truncateStart } from '../../utils/format.js'
+import {
+  applyClockSnapshot,
+  buildCandidateStats,
+  canCycleQualityBeforePlayback,
+  directSkipNote,
+  planCandidatePlayback,
+  planStreamRetry,
+  type CandidateMeta
+} from '../../utils/direct.js'
+import { sourceHealth } from '../../utils/health.js'
 import { hasMpvSkipScript } from '../../utils/players.js'
+import { pad2 } from '../../utils/tv.js'
 import { log } from '../../utils/log.js'
 import { usePlayer } from './usePlayer.js'
 import { usePhoneShare, type NextEpisodeTarget, type PhoneShareState } from './usePhoneShare.js'
@@ -47,9 +59,40 @@ export type StreamTeardown =
       row: SearchResult
       finished: boolean
       elapsedSecs: number
+      /** Clock position at stop (mpv/IINA IPC); null without a clock. */
+      positionSecs: number | null
+      /** Clock/API duration at stop; null when unknown. */
+      durationSecs: number | null
+      /** True when the stream ended on an error (no resume, no next-up). */
+      failed: boolean
       audio: AudioTrack
       stats: StreamStats | null
     }
+
+/** Input for one direct stream-lane playback (movie, episode or anime). */
+export interface DirectPlayInput {
+  /** Canonical row describing the title/episode (stats, resume, next-up). */
+  row: SearchResult
+  /** The selected candidate. */
+  candidate: StreamCandidate
+  /** Ordered candidates for fallback/quality cycling (defaults to [candidate]). */
+  queue?: readonly StreamCandidate[]
+  startAtSecs?: number | null
+}
+
+/** Live view of the direct candidate on screen (for StreamScreen). */
+export interface DirectViewState {
+  candidate: StreamCandidate
+  /** 0-based index in the queue (quality / fallback position). */
+  index: number
+  total: number
+  /** True when the playback URL and subtitles go through the loopback relay. */
+  relayed: boolean
+  /** ms timestamp the candidate launched (wall-clock elapsed fallback). */
+  startedAt: number
+  /** True once the mpv/IINA IPC clock is connected. */
+  clockConnected: boolean
+}
 
 export interface UseStreamSessionOptions {
   config: TorrentialConfig
@@ -83,17 +126,21 @@ export interface StreamSession {
   cyclePhoneAddress: () => void
   keepNote: string | null
   clearKeepNote: () => void
+  /** Direct-stream candidate view (quality/source/relay), null for torrents. */
+  direct: DirectViewState | null
+  /** Cycle to the next quality candidate before playback starts (q). */
+  cycleQuality: () => void
   beginStream: (
     torrentId: string,
     target?: StreamTarget,
     startAtSecs?: number | null,
     context?: TorrentStreamContext
   ) => void
-  /** Open a direct HLS stream (anime) without touching WebTorrent. */
-  beginDirectStream: (row: SearchResult, startAtSecs?: number | null) => void
+  /** Open a direct stream-lane candidate without touching WebTorrent. */
+  beginDirectStream: (input: DirectPlayInput) => void
   teardownStream: (reason?: 'stop' | 'player-exit') => Promise<void>
   selectFile: (fileIndex: number) => void
-  /** Full app shutdown: player, engine, shared client, then exit Ink. */
+  /** Full app shutdown: player, engine, relay, shared client, then exit Ink. */
   shutdown: () => Promise<void>
 }
 
@@ -103,16 +150,60 @@ function describeKept(kept: KeptFile): string {
   return `saved → ${truncateStart(kept.destPath, 64)} (${formatBytes(kept.sizeBytes)}, ${completeness})`
 }
 
+function candidateMetaFor(row: SearchResult, candidate: StreamCandidate): CandidateMeta {
+  const episode = row.episodeNumber
+  const mediaTitle = episode !== undefined ? `${row.title} S01E${pad2(episode)}` : row.title
+  return {
+    title: row.title,
+    mediaTitle,
+    episode: episode ?? 0,
+    audio: row.audio === 'dub' ? 'dub' : 'sub',
+    language: candidate.language,
+    episodeTitle: row.episodeTitle,
+    anilistId: row.anilistId,
+    malId: row.malId,
+    durationSecs: row.episodeDurationSecs ?? null
+  }
+}
+
+interface DirectRuntime {
+  row: SearchResult
+  queue: StreamCandidate[]
+  index: number
+  startedAt: number
+  startAtSecs: number | null
+  retriesUsed: number
+  relay: StreamRelay | null
+  relayToken: string | null
+  stats: StreamStats
+}
+
+interface LaunchDirectOptions {
+  index: number
+  startAtSecs: number | null
+  retriesUsed: number
+  /** True for retries/quality cycles that reuse the live relay session. */
+  keepRelay?: boolean
+}
+
 /**
- * Stream session orchestration: torrent engine lifecycle + direct HLS
+ * Stream session orchestration: torrent engine lifecycle + direct stream-lane
  * playback. Player process handling lives in usePlayer, phone sharing and
  * auto-advance hand-off live in usePhoneShare, and teardown reports an
  * explicit result instead of guessing which screen to show.
+ *
+ * Direct streams:
+ *  - with `stream_relay` on, the candidate goes through the loopback relay
+ *    (upstream headers stay on the relay session, subtitles are proxied);
+ *  - with `stream_fallback` on, a failed candidate tries the next one once;
+ *  - with `mpv_ipc` on and mpv/IINA, clock events feed
+ *    StreamStats.positionSecs / durationSecs (never a fake percentage).
  */
 export function useStreamSession(opts: UseStreamSessionOptions): StreamSession {
   const { exit } = useApp()
   const [stats, setStats] = useState<StreamStats | null>(null)
   const [keepNote, setKeepNote] = useState<string | null>(null)
+  const [direct, setDirect] = useState<DirectViewState | null>(null)
 
   const playerHandle = usePlayer({
     config: opts.config,
@@ -126,7 +217,11 @@ export function useStreamSession(opts: UseStreamSessionOptions): StreamSession {
   const tearingDownRef = useRef(false)
   const shuttingDownRef = useRef(false)
   const lastUrlRef = useRef<string | null>(null)
-  const directRef = useRef<{ row: SearchResult; startedAt: number } | null>(null)
+  const directRef = useRef<DirectRuntime | null>(null)
+  const relayRef = useRef<StreamRelay | null>(null)
+  const relayBootingRef = useRef<Promise<StreamRelay | null> | null>(null)
+  const relayEpochRef = useRef(0)
+  const directSeqRef = useRef(0)
   const torrentContextRef = useRef<TorrentStreamContext | undefined>(undefined)
   const optsRef = useRef(opts)
   optsRef.current = opts
@@ -167,6 +262,185 @@ export function useStreamSession(opts: UseStreamSessionOptions): StreamSession {
     cleanup: cleanupPhone
   } = phoneHandle
 
+  /* ------------------------------------------------------------------ *
+   * Relay + playback clock helpers
+   * ------------------------------------------------------------------ */
+
+  const ensureRelay = useCallback(async (): Promise<StreamRelay | null> => {
+    if (relayRef.current) return relayRef.current
+    const epoch = relayEpochRef.current
+    if (!relayBootingRef.current) {
+      relayBootingRef.current = (async () => {
+        const relay = new StreamRelay()
+        try {
+          await relay.listen(0)
+          if (relayEpochRef.current !== epoch) {
+            await relay.close().catch(() => {})
+            return null
+          }
+          relayRef.current = relay
+          log('relay:listening', { port: relay.port })
+          return relay
+        } catch {
+          log('relay:failed')
+          return null
+        } finally {
+          relayBootingRef.current = null
+        }
+      })()
+    }
+    return relayBootingRef.current
+  }, [])
+
+  const updateDirectClock = useCallback((positionSecs?: number, durationSecs?: number): void => {
+    const current = statsRef.current
+    if (!current || current.backend !== 'api') return
+    const next = applyClockSnapshot(current, {
+      positionSecs: typeof positionSecs === 'number' ? positionSecs : null,
+      durationSecs: typeof durationSecs === 'number' ? durationSecs : null
+    })
+    if (next === current) return
+    statsRef.current = next
+    if (directRef.current) directRef.current.stats = next
+    setStats(next)
+  }, [])
+
+  const updateDirectClockRef = useRef(updateDirectClock)
+  updateDirectClockRef.current = updateDirectClock
+
+  const launchDirectCandidateRef = useRef<
+    (input: DirectPlayInput, options: LaunchDirectOptions) => Promise<void>
+  >(async () => {})
+
+  const handleDirectFailure = useCallback((message: string): void => {
+    const runtime = directRef.current
+    if (!runtime || tearingDownRef.current) return
+    const o = optsRef.current
+    const failed = runtime.queue[runtime.index]
+    if (failed) sourceHealth.failure(failed.sourceId, message)
+    const nextIndex = planStreamRetry({
+      fallbackEnabled: o.config.stream_fallback,
+      retriesUsed: runtime.retriesUsed,
+      index: runtime.index,
+      total: runtime.queue.length
+    })
+    log('stream:direct-failed', {
+      index: runtime.index,
+      total: runtime.queue.length,
+      retry: nextIndex !== null
+    })
+    if (nextIndex !== null) {
+      runtime.retriesUsed += 1
+      void launchDirectCandidateRef.current(
+        { row: runtime.row, candidate: runtime.queue[nextIndex], queue: runtime.queue },
+        {
+          index: nextIndex,
+          startAtSecs: runtime.startAtSecs,
+          retriesUsed: runtime.retriesUsed,
+          keepRelay: true
+        }
+      )
+      return
+    }
+    const failedStats: StreamStats = {
+      ...runtime.stats,
+      phase: 'error',
+      error: oneLine(message, 200) || 'direct stream failed',
+      errorHint: 'the other lane is one key away — or press b to go back'
+    }
+    statsRef.current = failedStats
+    runtime.stats = failedStats
+    setStats(failedStats)
+    setDirect(current => (current ? { ...current, clockConnected: false } : current))
+  }, [])
+
+  const handleDirectFailureRef = useRef(handleDirectFailure)
+  handleDirectFailureRef.current = handleDirectFailure
+
+  const launchDirectCandidate = useCallback(
+    async (input: DirectPlayInput, options: LaunchDirectOptions): Promise<void> => {
+      const o = optsRef.current
+      const queue = input.queue && input.queue.length > 0 ? [...input.queue] : [input.candidate]
+      const index = Math.max(0, Math.min(Math.trunc(options.index), queue.length - 1))
+      const candidate = queue[index]
+      if (!candidate) return
+      const seq = ++directSeqRef.current
+      await playerHandle.close()
+      if (seq !== directSeqRef.current) return
+
+      const prev = directRef.current
+      if (prev?.relay && prev.relayToken) prev.relay.dropSession(prev.relayToken)
+      let relay: StreamRelay | null = options.keepRelay
+        ? (relayRef.current ?? prev?.relay ?? null)
+        : null
+      if (o.config.stream_relay) {
+        if (!relay) relay = await ensureRelay()
+      } else {
+        relay = null
+      }
+      if (seq !== directSeqRef.current) return
+
+      const session = relay ? relay.createSession({ url: candidate.url, headers: candidate.headers }) : null
+      const meta = candidateMetaFor(input.row, candidate)
+      const plan = planCandidatePlayback(candidate, meta, session)
+      const directStats = buildCandidateStats(candidate, meta, plan.subtitles)
+      const skipNote = directSkipNote(
+        { ...input.row, intro: candidate.intro ?? null, outro: candidate.outro ?? null },
+        hasMpvSkipScript()
+      )
+      if (skipNote && directStats.direct) directStats.direct.skipNote = skipNote
+      const startedAt = Date.now()
+      const runtime: DirectRuntime = {
+        row: input.row,
+        queue,
+        index,
+        startedAt,
+        startAtSecs: options.startAtSecs,
+        retriesUsed: options.retriesUsed,
+        relay,
+        relayToken: session?.token ?? null,
+        stats: directStats
+      }
+      directRef.current = runtime
+      statsRef.current = directStats
+      setStats(directStats)
+      setDirect({
+        candidate,
+        index,
+        total: queue.length,
+        relayed: plan.relayed,
+        startedAt,
+        clockConnected: false
+      })
+      log('stream:direct', { relayed: plan.relayed, index, total: queue.length })
+
+      playerHandle.launch({
+        url: plan.spec.url,
+        startAtSecs: options.startAtSecs,
+        direct: plan.spec,
+        onExit: () => {
+          void teardownRef.current('player-exit')
+        },
+        onEarlyExit: () => {
+          handleDirectFailureRef.current('player closed before playback started')
+        },
+        onLaunchFailed: reason => {
+          handleDirectFailureRef.current(oneLine(reason, 140) || 'player launch failed')
+        },
+        onClockPosition: secs => updateDirectClockRef.current(secs, undefined),
+        onClockDuration: secs => updateDirectClockRef.current(undefined, secs),
+        onClockStatus: connected =>
+          setDirect(current => (current ? { ...current, clockConnected: connected } : current))
+      })
+    },
+    [ensureRelay, playerHandle]
+  )
+  launchDirectCandidateRef.current = launchDirectCandidate
+
+  /* ------------------------------------------------------------------ *
+   * Torrent paths
+   * ------------------------------------------------------------------ */
+
   /** Launch the desktop player for a torrent endpoint URL (no phone checks). */
   const launchTorrentLocal = useCallback(
     (url: string, startAtSecs: number | null): void => {
@@ -200,8 +474,9 @@ export function useStreamSession(opts: UseStreamSessionOptions): StreamSession {
     async (reason: 'stop' | 'player-exit'): Promise<StreamTeardown | null> => {
       if (tearingDownRef.current) return null
       tearingDownRef.current = true
+      directSeqRef.current++
       cleanupPhone()
-      const direct = directRef.current
+      const directRuntime = directRef.current
       const engine = engineRef.current
       const finalStats = statsRef.current
       const context = torrentContextRef.current
@@ -211,20 +486,39 @@ export function useStreamSession(opts: UseStreamSessionOptions): StreamSession {
       lastUrlRef.current = null
       log('stream:teardown', { player: playerHandle.player !== null, engine: engine !== null })
       await playerHandle.close()
+      // Drop the relay session and close the loopback relay for this stream.
+      relayEpochRef.current++
+      const relay = relayRef.current ?? directRuntime?.relay ?? null
+      relayRef.current = null
+      if (relay) {
+        if (directRuntime?.relayToken) {
+          try {
+            relay.dropSession(directRuntime.relayToken)
+          } catch {
+            /* already gone */
+          }
+        }
+        await Promise.race([relay.close().catch(() => {}), delay(1500)])
+      }
       if (engine) await Promise.race([engine.stop(), delay(3000)])
       setPlayer(null)
       setStats(null)
+      setDirect(null)
       statsRef.current = null
       tearingDownRef.current = false
 
-      if (direct) {
-        const elapsedSecs = Math.max(0, (Date.now() - direct.startedAt) / 1000)
+      if (directRuntime) {
+        const elapsedSecs = Math.max(0, (Date.now() - directRuntime.startedAt) / 1000)
+        const failed = finalStats?.phase === 'error'
         return {
           kind: 'direct',
-          row: direct.row,
-          finished: reason === 'player-exit',
+          row: directRuntime.row,
+          finished: reason === 'player-exit' && !failed,
           elapsedSecs,
-          audio: direct.row.audio ?? 'sub',
+          positionSecs: finalStats?.positionSecs ?? null,
+          durationSecs: finalStats?.durationSecs ?? directRuntime.row.episodeDurationSecs ?? null,
+          failed,
+          audio: directRuntime.row.audio ?? 'sub',
           stats: finalStats
         }
       }
@@ -258,7 +552,9 @@ export function useStreamSession(opts: UseStreamSessionOptions): StreamSession {
       context?: TorrentStreamContext
     ): void => {
       const o = optsRef.current
+      directSeqRef.current++
       directRef.current = null
+      setDirect(null)
       torrentContextRef.current = context
       statsRef.current = null
       setStats(null)
@@ -304,37 +600,58 @@ export function useStreamSession(opts: UseStreamSessionOptions): StreamSession {
   )
   beginStreamRef.current = beginStream
 
-  const beginDirectStream = useCallback(
-    (row: SearchResult, startAtSecs: number | null = null): void => {
-      if (!row.anime || !row.streamUrl) return
-      const spec = buildDirectPlaybackSpec(row)
-      if (!spec) return
-      const o = optsRef.current
-      const directStats = buildDirectStats(row)
-      const skipNote = directSkipNote(row, hasMpvSkipScript())
-      if (skipNote && directStats.direct) directStats.direct.skipNote = skipNote
+  /* ------------------------------------------------------------------ *
+   * Direct stream-lane paths
+   * ------------------------------------------------------------------ */
 
+  const beginDirectStream = useCallback(
+    (input: DirectPlayInput): void => {
+      const o = optsRef.current
+      if (!input || !input.row || !input.candidate) return
+      directSeqRef.current++
+      directRef.current = null
       engineRef.current = null
       torrentContextRef.current = undefined
       lastUrlRef.current = null
-      setPlayer(null)
       resetForStream()
-      directRef.current = { row, startedAt: Date.now() }
-      statsRef.current = directStats
-      setStats(directStats)
-      o.onBegin({ kind: 'direct', row })
-
-      playerHandle.launch({
-        url: spec.url,
-        startAtSecs,
-        direct: spec,
-        onExit: () => {
-          void teardownRef.current('player-exit')
-        }
+      setDirect(null)
+      o.onBegin({ kind: 'direct', row: input.row })
+      void launchDirectCandidateRef.current(input, {
+        index: 0,
+        startAtSecs: input.startAtSecs ?? null,
+        retriesUsed: 0
       })
     },
-    [playerHandle, resetForStream, setPlayer]
+    [resetForStream]
   )
+
+  const cycleQuality = useCallback((): void => {
+    const runtime = directRef.current
+    if (!runtime || runtime.queue.length < 2) return
+    const current = statsRef.current
+    const elapsed = Math.max(0, (Date.now() - runtime.startedAt) / 1000)
+    if (
+      !canCycleQualityBeforePlayback({
+        candidateCount: runtime.queue.length,
+        phase: current?.phase ?? 'streaming',
+        positionSecs: current?.positionSecs ?? null,
+        elapsedSecs: elapsed
+      })
+    ) {
+      return
+    }
+    const next = (runtime.index + 1) % runtime.queue.length
+    log('stream:direct-quality', { index: next, total: runtime.queue.length })
+    void launchDirectCandidateRef.current(
+      { row: runtime.row, candidate: runtime.queue[next], queue: runtime.queue },
+      {
+        index: next,
+        startAtSecs: runtime.startAtSecs,
+        retriesUsed: runtime.retriesUsed,
+        keepRelay: true
+      }
+    )
+  }, [])
 
   const selectFile = useCallback((fileIndex: number): void => {
     engineRef.current?.selectFile(fileIndex)
@@ -360,6 +677,8 @@ export function useStreamSession(opts: UseStreamSessionOptions): StreamSession {
     cyclePhoneAddress,
     keepNote,
     clearKeepNote,
+    direct,
+    cycleQuality,
     beginStream,
     beginDirectStream,
     teardownStream,
