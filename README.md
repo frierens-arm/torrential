@@ -153,6 +153,10 @@ npm link             # puts `torrential` on your PATH
 No global install needed: `node dist/cli.js` runs the checkout directly. No
 external tools either — every speed feature is pure Node/WebTorrent.
 
+Once installed, `torrential -U` (or `--update`) updates in place, like
+`ani-cli -U`: a git checkout is pulled and rebuilt for you, and installs
+without `.git` download and build the latest GitHub source, then swap it in.
+
 - **`EBADENGINE` / `ReferenceError: File is not defined`** — you're on Node
   18/20. Install Node 22 first; `.npmrc` makes the failure happen at install
   time with a clear message.
@@ -182,6 +186,7 @@ torrential --doctor               # check Node, player, port, sources
 torrential --debug "severance"    # write <cache>/torrential.log
 torrential --no-player --magnet '…'           # print the stream URL only
 torrential --clear-cache          # wipe the cache, then run
+torrential -U                      # pull the latest code and rebuild it
 ```
 
 The search bar also takes pasted magnets, bare info-hashes, and slash commands:

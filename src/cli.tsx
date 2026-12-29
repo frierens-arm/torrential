@@ -16,6 +16,7 @@ import { EngineHost } from './engine/host.js'
 import { runDoctor } from './doctor.js'
 import { enableFileLog, log, resolveLogPath } from './utils/log.js'
 import { pruneMetadataCache } from './utils/cache.js'
+import { runUpdate } from './utils/update.js'
 
 /* ------------------------------------------------------------------ *
  * Argument parsing (hand-rolled, zero deps)
@@ -59,6 +60,8 @@ interface CliArgs {
   debug?: string
   /** --doctor: print the environment report and exit. */
   doctor: boolean
+  /** -U / --update: pull the latest code from GitHub, rebuild and exit. */
+  update: boolean
   /** --offline: skip the network probes (doctor). */
   offline: boolean
   help: boolean
@@ -122,6 +125,9 @@ const HELP = `
         --debug[=<path>]    write a diagnostic log (default:
                             <cache dir>/torrential.log). Also enabled by
                             TORRENTIAL_DEBUG=1 or TORRENTIAL_LOG=<path>
+    -U, --update            update torrential to the latest GitHub version:
+                            pull the checkout and rebuild it automatically
+                            (or install the latest build), then exit
 
   Speed (defaults are already tuned — tweak for your network):
         --turbo / --no-turbo    turbo serving: playhead-driven piece windows
@@ -194,6 +200,7 @@ function parseArgs(argv: string[]): CliArgs {
     keepCache: false,
     clearCache: false,
     doctor: false,
+    update: false,
     offline: false,
     help: false,
     version: false
@@ -239,6 +246,10 @@ function parseArgs(argv: string[]): CliArgs {
     }
     if (arg === '-v' || arg === '--version') {
       args.version = true
+      continue
+    }
+    if (arg === '-U' || arg === '--update') {
+      args.update = true
       continue
     }
     if (arg === '--no-player') {
@@ -509,6 +520,12 @@ function main(): void {
   }
   if (args.version) {
     process.stdout.write(`torrential ${VERSION}\n`)
+    return
+  }
+  if (args.update) {
+    void runUpdate().then(result => {
+      process.exitCode = result.ok ? 0 : 1
+    })
     return
   }
   if (args.listPlayers) {
