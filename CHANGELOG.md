@@ -48,6 +48,12 @@ source card per movie or episode. Everything stays local, keyless and free.
   `--doctor` prints `ok` or `broken` per stream source.
 - **CLI flags.** `--prefer torrent|stream|auto`, `--stream-sources <ids>`,
   `--no-stream-relay`, `--no-stream-fallback`, `--no-mpv-ipc`.
+- **Self-update with `torrential -U` (or `--update`), like `ani-cli -U`.**
+  A git checkout is fast-forwarded from its upstream branch and rebuilt for
+  you (`npm install` only when the lockfile changed, then `npm run build`).
+  Installs without `.git` compare versions with GitHub `main`, build the
+  download in a temp directory and swap the published files in. Local changes
+  and diverged branches stop with a clear message instead of being overwritten.
 - **Config keys.** `prefer`, `stream_sources`, `stream_relay`,
   `stream_timeout`, `stream_fallback`, `mpv_ipc`.
 
@@ -67,6 +73,9 @@ source card per movie or episode. Everything stays local, keyless and free.
   relay wiring (real `StreamRelay` session), subtitle proxying, clock wiring
   (`applyClockSnapshot`, `directClockLabel`, IPC argv for mpv/IINA/VLC/custom,
   `redactUrlArgs`), one-shot stream retry and dead-torrent detection.
+- `test/update.test.ts` covers version comparison, the git fast-forward /
+  rebuild / refusal paths and the non-git archive update with a fake runner
+  and fetch.
 - `test/relay.test.ts`, `test/streams.test.ts`, `test/health.test.ts`,
   `test/direct.test.ts`, `test/players.test.ts` and `test/navigation.test.ts`
   keep covering the foundation and earlier parts.
